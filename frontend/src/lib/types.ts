@@ -1,4 +1,48 @@
 export type Role = "student" | "officer" | "supervisor" | "admin";
+
+export type CanonicalRole =
+  | "citizen"
+  | "local_officer"
+  | "local_supervisor"
+  | "authority_head"
+  | "collector"
+  | "system_admin";
+
+export const LEGACY_TO_CANONICAL_ROLE: Record<Role, CanonicalRole> = {
+  student: "citizen",
+  officer: "local_officer",
+  supervisor: "local_supervisor",
+  admin: "system_admin",
+};
+
+const CANONICAL_ROLE_SET = new Set<string>([
+  "citizen",
+  "local_officer",
+  "local_supervisor",
+  "authority_head",
+  "collector",
+  "system_admin",
+]);
+
+export function isLegacyRole(role: string): role is Role {
+  return (
+    typeof role === "string" &&
+    Object.prototype.hasOwnProperty.call(LEGACY_TO_CANONICAL_ROLE, role)
+  );
+}
+
+export function normalizeRole(role: string): CanonicalRole | null {
+  if (typeof role !== "string") return null;
+  const cleaned = role.trim().toLowerCase();
+  if (!cleaned) return null;
+  if (CANONICAL_ROLE_SET.has(cleaned)) {
+    return cleaned as CanonicalRole;
+  }
+  if (Object.prototype.hasOwnProperty.call(LEGACY_TO_CANONICAL_ROLE, cleaned)) {
+    return LEGACY_TO_CANONICAL_ROLE[cleaned as Role];
+  }
+  return null;
+}
 export type Channel = "web" | "telegram" | "whatsapp";
 export type Language = "en" | "hi" | "mr";
 export type UrgencyLevel = "low" | "normal" | "high" | "urgent";

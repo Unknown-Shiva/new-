@@ -14,7 +14,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from app.core.errors import AuthenticationError, AuthorizationError
-from app.models.enums import Role
+from app.models.enums import CanonicalRole, Role, normalize_role
 
 REDACTED_VALUE = "[REDACTED]"
 
@@ -87,13 +87,24 @@ class ActorContext(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     actor_id: str
-    role: Role
+    role: Role | CanonicalRole
     is_confidential_masked: bool = False
     scopes: tuple[str, ...] = ()
     department_code: str | None = None
     channel: str | None = None
     channel_user_ref: str | None = None
     scoped_complaint_id: str | None = None
+    designation: str | None = None
+    office_code: str | None = None
+    jurisdiction_code: str | None = None
+
+    @property
+    def canonical_role(self) -> CanonicalRole | None:
+        """Return the normalized canonical human role, or None for non-human actors."""
+        try:
+            return normalize_role(self.role)
+        except ValueError:
+            return None
 
 
 def ensure_actor_authorized(
@@ -186,7 +197,7 @@ def _b64url_decode(segment: str) -> bytes:
 def create_signed_token(
     *,
     actor_id: str,
-    role: Role,
+    role: Role | CanonicalRole,
     signing_secret: str,
     issuer: str = "hackfusion-api",
     ttl_seconds: int = 3600,
@@ -297,7 +308,12 @@ def verify_signed_token(
             return None
         if not isinstance(role_raw, str):
             return None
-        role = Role(role_raw.strip().lower())
+        normalized_role = role_raw.strip().lower()
+        role: Role | CanonicalRole
+        try:
+            role = Role(normalized_role)
+        except ValueError:
+            role = CanonicalRole(normalized_role)
 
         raw_scopes = claims.get("scopes", [])
         scopes = (
