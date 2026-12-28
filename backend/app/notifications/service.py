@@ -73,8 +73,10 @@ class UnifiedNotificationService:
     ) -> bool:
         """Determine conservatively whether complaint content must be notification-redacted."""
         if complaint_id and self._policy_repo is not None:
-            decisions = await self._policy_repo.list_decisions_for_complaint(complaint_id, limit=1)
-            if decisions and (decisions[0].sensitive or decisions[0].identity_hiding_required):
+            decisions = await self._policy_repo.list_decisions_for_complaint(
+                complaint_id, limit=10_000
+            )
+            if any(d.sensitive or d.identity_hiding_required for d in decisions):
                 return True
         if category_code and self._master_repo is not None:
             rows = await self._master_repo.list_by_category_code(category_code, active_only=True)

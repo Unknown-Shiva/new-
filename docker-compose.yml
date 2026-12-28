@@ -43,6 +43,9 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-["http://localhost:3000","http://127.0.0.1:3000"]}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
       AI_PROVIDER: ${AI_PROVIDER:-mock}
+      AI_MODEL: ${AI_MODEL:-mock-grievance-model}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_BASE_URL: ${AI_BASE_URL:-}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-mock}
       WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-mock}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
@@ -94,12 +97,21 @@ services:
       TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
     healthcheck:
       test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import asyncio, os, asyncpg; async def c(): conn = await asyncpg.connect(os.environ['DATABASE_URL'].replace('+asyncpg','')); row = await conn.fetchrow(\"SELECT status FROM worker_heartbeats WHERE worker_name='default' AND last_heartbeat > NOW() - INTERVAL '120 seconds'\"); await conn.close(); assert row is not None; asyncio.run(c())",
-        ]
+        - CMD
+        - python
+        - -c
+        - |
+          import asyncio, os, asyncpg
+          async def check():
+              conn = await asyncpg.connect(os.environ["DATABASE_URL"].replace("+asyncpg", ""))
+              try:
+                  return await conn.fetchval("""
+                      SELECT 1 FROM worker_heartbeats WHERE worker_name = 'default'
+                      AND last_heartbeat > NOW() - INTERVAL '120 seconds'
+                  """)
+              finally:
+                  await conn.close()
+          raise SystemExit(0 if asyncio.run(check()) else 1)
       interval: 30s
       timeout: 10s
       retries: 3

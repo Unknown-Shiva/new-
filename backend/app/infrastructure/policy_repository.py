@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -120,3 +121,19 @@ class InMemoryPolicyRepository:
             ]
             matches.sort(key=lambda item: item.created_at, reverse=True)
             return tuple(matches[offset : offset + limit])
+
+    async def list_decisions_for_complaints(
+        self,
+        complaint_ids: Sequence[str],
+    ) -> dict[str, tuple[PolicyDecision, ...]]:
+        """Map each complaint ID that has decisions to all of them, newest first."""
+        wanted = set(complaint_ids)
+        grouped: dict[str, list[PolicyDecision]] = {}
+        async with self._lock:
+            for item in self._decisions.values():
+                if item.complaint_id in wanted:
+                    grouped.setdefault(item.complaint_id, []).append(item)
+        return {
+            cid: tuple(sorted(items, key=lambda item: item.created_at, reverse=True))
+            for cid, items in grouped.items()
+        }

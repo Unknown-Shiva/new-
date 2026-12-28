@@ -150,5 +150,5 @@ class PredictionRepository(Protocol):
         self,
         complaint_id: str,
     ) -> ComplaintPolicyContext | None:
-        """Fetch latest persisted policy routing/SLA decision for complaint_id if stored."""
+        """Fetch the latest SLA and review flags, with the department of the intake decision."""
         ...

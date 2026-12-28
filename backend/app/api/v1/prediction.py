@@ -200,7 +200,7 @@ async def review_recommendation(
         recommendation_id,
         decision=payload.decision,
         actor_id=actor.actor_id,
-        actor_role=actor.role,
+        actor_role=Role(actor.role),
         caller_department_code=(
             actor.department_code
             if actor.role in {Role.OFFICER, Role.SUPERVISOR} and actor.department_code

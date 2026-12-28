@@ -29,7 +29,7 @@ from app.models.prediction import (
 )
 from app.prediction.features.extractor import SYNTHETIC_CATEGORY_DEPARTMENT
 from app.prediction.services.recurrence_prediction_service import RecurrencePredictionService
-from app.prediction.services.sla_prediction_service import SLAPredictionService
+from app.prediction.services.sla_prediction_service import SLAPredictionService, SLAWorkload
 
 _prio_logger = logging.getLogger(f"{APP_LOGGER_NAME}.prediction.prioritization")
 
@@ -106,6 +106,7 @@ class PrioritizationService:
         actor_id: str,
         now: datetime,
         request_id: str | None,
+        workload: SLAWorkload,
     ) -> list[ProactiveRecommendationRecord]:
         created_or_existing: list[ProactiveRecommendationRecord] = []
         cid = complaint.complaint_id
@@ -114,11 +115,12 @@ class PrioritizationService:
             actor_id=actor_id,
             persist=False,
             request_id=request_id,
+            workload=workload,
         )
         policy_ctx = await self._pred_repo.get_complaint_policy_context(cid)
         sensitive = bool(policy_ctx and policy_ctx.sensitive)
         requires_hr = bool(policy_ctx and policy_ctx.requires_human_review)
-        dept = (
+        dept = complaint.assigned_department_code or (
             policy_ctx.department_code
             if policy_ctx and policy_ctx.department_code
             else SYNTHETIC_CATEGORY_DEPARTMENT.get(complaint.category_code.lower())
@@ -264,6 +266,7 @@ class PrioritizationService:
 
         async with self._tx.transaction():
             complaints = await self._pred_repo.list_all_complaints(limit=500)
+            workload = await self._sla_service.load_workload()
             for comp in complaints:
                 if comp.status not in {
                     ComplaintStatus.AWAITING_REVIEW,
@@ -293,6 +296,7 @@ class PrioritizationService:
                         actor_id=actor_id,
                         now=now,
                         request_id=request_id,
+                        workload=workload,
                     )
                 )
 

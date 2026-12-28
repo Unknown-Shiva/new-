@@ -11,12 +11,14 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.interfaces.policy import PolicyRepository
 from app.models.complaint import (
     TEMPORARY_CATEGORY_CATALOGUE,
     CategoryOption,
     ComplaintRecord,
 )
-from app.models.enums import Channel, ComplaintStatus
+from app.models.enums import Channel, ComplaintStatus, UrgencyLevel
+from app.policy.models import routed_department_code_for
 
 
 class InMemoryCategoryRepository:
@@ -41,7 +43,8 @@ class InMemoryCategoryRepository:
 class InMemoryComplaintRepository:
     """Concurrency-safe in-memory ComplaintRepository implementation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, policy_repository: PolicyRepository | None = None) -> None:
+        self._policy_repo = policy_repository
         self._by_id: dict[str, ComplaintRecord] = {}
         self._idempotency_index: dict[tuple[Channel, str, str], str] = {}
         self._lock = asyncio.Lock()
@@ -146,7 +149,8 @@ class InMemoryComplaintRepository:
         *,
         search: str | None = None,
         category_code: str | None = None,
-        assigned_department_code: str | None = None,
+        routed_department_code: str | None = None,
+        urgency: UrgencyLevel | None = None,
         status: ComplaintStatus | None = None,
         originating_channel: Channel | None = None,
         created_after: datetime | None = None,
@@ -160,17 +164,26 @@ class InMemoryComplaintRepository:
         needle = search.strip().lower() if search and search.strip() else None
         cat = category_code.strip().lower() if category_code and category_code.strip() else None
         dept = (
-            assigned_department_code.strip().lower()
-            if assigned_department_code and assigned_department_code.strip()
+            routed_department_code.strip().lower()
+            if routed_department_code and routed_department_code.strip()
             else None
         )
         async with self._lock:
             records = list(self._by_id.values())
+        decisions = (
+            await self._policy_repo.list_decisions_for_complaints([r.complaint_id for r in records])
+            if dept is not None and self._policy_repo is not None
+            else {}
+        )
         filtered: list[ComplaintRecord] = []
         for rec in records:
             if cat is not None and rec.category_code.lower() != cat:
                 continue
-            if dept is not None and (rec.assigned_department_code or "").lower() != dept:
+            if dept is not None:
+                routed = routed_department_code_for(rec, decisions.get(rec.complaint_id, ()))
+                if routed != dept:
+                    continue
+            if urgency is not None and rec.urgency != urgency:
                 continue
             if status is not None and rec.status != status:
                 continue

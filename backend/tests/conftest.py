@@ -166,18 +166,18 @@ def make_test_container(
     resolved_embedding_provider = embedding_provider or build_embedding_provider(settings)
     audit_sink = InMemoryAuditSink()
     category_repository = InMemoryCategoryRepository()
-    complaint_repository = InMemoryComplaintRepository()
+    policy_repository = InMemoryPolicyRepository(
+        default_version=settings.policy_version,
+        confidence_threshold=settings.policy_confidence_threshold,
+        default_human_review=settings.policy_default_human_review,
+    )
+    complaint_repository = InMemoryComplaintRepository(policy_repository=policy_repository)
     communication_repository = InMemoryCommunicationRepository()
     webhook_event_repository = InMemoryWebhookEventRepository()
     notification_repository = InMemoryNotificationRepository()
     citizen_challenge_repository = InMemoryCitizenChallengeRepository()
     worker_heartbeat_repository = InMemoryWorkerHeartbeatRepository()
     master_data_repository = InMemoryMasterDataRepository()
-    policy_repository = InMemoryPolicyRepository(
-        default_version=settings.policy_version,
-        confidence_threshold=settings.policy_confidence_threshold,
-        default_human_review=settings.policy_default_human_review,
-    )
     historical_repository = InMemoryHistoricalRepository(
         complaint_repository=complaint_repository,
         schema_dimensions=settings.embedding_dimensions,

@@ -230,16 +230,17 @@ class InMemoryPredictionRepository:
         complaint_id: str,
     ) -> ComplaintPolicyContext | None:
         decisions = await self._policy_repo.list_decisions_for_complaint(
-            complaint_id, limit=1, offset=0
+            complaint_id, limit=10_000, offset=0
         )
         if not decisions:
             return None
         dec = decisions[0]
+        intake = decisions[-1]
         return ComplaintPolicyContext(
             sla_days=dec.sla_days,
             department_code=(
-                dec.selected_department.department_code
-                if dec.selected_department is not None
+                intake.selected_department.department_code
+                if intake.selected_department is not None
                 else None
             ),
             jurisdiction=dec.jurisdiction,

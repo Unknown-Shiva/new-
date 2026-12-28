@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID
@@ -10,9 +11,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.security import mask_identifier
+from app.models.complaint import ComplaintRecord
 from app.models.enums import ActorType, Role
 from app.models.ids import is_valid_complaint_id
 
+AI_TRIAGE_POLICY_COMPONENT_ID = "ai_triage_orchestrator"
 DETERMINISTIC_POLICY_COMPONENT_ID = "deterministic_policy_engine"
 
 
@@ -182,3 +185,18 @@ class PolicyDecision(BaseModel):
                 "Auto resolution actions cannot be permitted when auto_resolution_allowed is False."
             )
         return self
+
+
+def routed_department_code_for(
+    record: ComplaintRecord,
+    decisions: Sequence[PolicyDecision],
+) -> str | None:
+    """Return the one department that owns a complaint, for access, events, and queues.
+
+    An explicit assignment wins. Before that, the intake decision (last in the newest-first
+    list) counts, so evaluating the policy again cannot move a case to another department.
+    """
+    if record.assigned_department_code:
+        return record.assigned_department_code.strip().lower()
+    intake = decisions[-1].selected_department if decisions else None
+    return intake.department_code.strip().lower() if intake is not None else None

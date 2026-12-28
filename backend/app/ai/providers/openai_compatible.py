@@ -85,12 +85,17 @@ class OpenAICompatibleAIProvider:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        # json_object mode only promises valid JSON, so the model must be told the field names.
+        instructions = (
+            f"{system_prompt}\n\nReply with one JSON object that matches this JSON Schema, "
+            f"and nothing else:\n{json.dumps(output_schema.model_json_schema())}"
+        )
         body: dict[str, Any] = {
             "model": self._model_name,
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": instructions},
                 {"role": "user", "content": json.dumps(dict(input_payload), ensure_ascii=False)},
             ],
         }

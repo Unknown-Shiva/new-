@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/AppShell";
 import { Field, Notice } from "@/components/ui";
@@ -25,7 +25,7 @@ interface AITriageDraftResponse {
     jurisdiction: string | null;
   } | null;
   clarification: { question: string } | null;
-  policy_decision: { requires_human_review: boolean } | null;
+  policy_decision: { decision_id: string; requires_human_review: boolean } | null;
 }
 
 interface ComplaintCreatedResponse {
@@ -46,6 +46,10 @@ const URGENCY = [
   ["urgent", "Urgent"],
 ] as const;
 
+const AI_SCORE_WAIT_MS = 8000;
+// Only has to be unique per citizen. crypto.randomUUID is missing on plain http.
+const newSubmissionKey = () => `web-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 export default function CitizenSubmitGrievancePage() {
   const { session, logout } = useAuth();
   const [language, setLanguage] = useState<FormLanguage>("en");
@@ -56,6 +60,9 @@ export default function CitizenSubmitGrievancePage() {
   const [description, setDescription] = useState("");
   const [aiDraft, setAiDraft] = useState<AITriageDraftResponse | null>(null);
   const [reviewStep, setReviewStep] = useState(false);
+  const aiDecision = useRef<Promise<string | null>>(Promise.resolve(null));
+  // The same key on a retry returns the first complaint instead of filing a second one.
+  const submissionKey = useRef("");
   const [created, setCreated] = useState<ComplaintCreatedResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -123,11 +130,30 @@ export default function CitizenSubmitGrievancePage() {
     e.preventDefault();
     if (!session?.accessToken) return;
     if (!reviewStep) {
+      // Score the final text while the citizen reads it back. Without a score the policy
+      // sends the case to a supervisor, so a failure here is safe.
+      aiDecision.current = apiFetch<AITriageDraftResponse>("/ai/triage", {
+        method: "POST",
+        token: session.accessToken,
+        body: JSON.stringify({
+          message: description.trim(),
+          language_hint: language,
+          known_location: location.trim(),
+          clarification_count: 5, // the form is complete, so ask nothing more
+        }),
+      })
+        .then((res) => res.policy_decision?.decision_id ?? null)
+        .catch(() => null);
+      submissionKey.current = newSubmissionKey();
       setReviewStep(true);
       return;
     }
     setBusy(true);
     setError(null);
+    const aiDecisionId = await Promise.race([
+      aiDecision.current,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), AI_SCORE_WAIT_MS)),
+    ]);
     try {
       const res = await apiFetch<ComplaintCreatedResponse>("/complaints", {
         method: "POST",
@@ -142,7 +168,8 @@ export default function CitizenSubmitGrievancePage() {
           location: location.trim(),
           urgency,
           confirmed_by_submitter: true,
-          ai_decision_id: aiDraft?.execution_id ?? null,
+          idempotency_key: submissionKey.current,
+          ai_decision_id: aiDecisionId,
         }),
       });
       setCreated(res);

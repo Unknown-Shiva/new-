@@ -7,7 +7,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
-from app.api.dependencies import get_policy_service, require_roles
+from app.api.dependencies import (
+    get_complaint_workflow_service,
+    get_policy_service,
+    require_roles,
+)
 from app.core.errors import AuthorizationError
 from app.core.logging import request_id_var
 from app.core.security import ActorContext, mask_identifier
@@ -20,6 +24,7 @@ from app.schemas.policy import (
     PolicyVersionListResponse,
     PolicyVersionResponse,
 )
+from app.services.complaint_workflow_service import ComplaintWorkflowService
 from app.services.policy_service import PolicyService
 
 router = APIRouter(prefix="/policy", tags=["policy"])
@@ -34,12 +39,15 @@ async def evaluate_policy(
         Depends(require_roles(Role.OFFICER, Role.SUPERVISOR, Role.ADMIN, Role.AI_SYSTEM)),
     ],
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
+    workflow_service: Annotated[ComplaintWorkflowService, Depends(get_complaint_workflow_service)],
 ) -> PolicyDecisionResponse:
     """Deterministically evaluate policy rules and record an immutable audit trail."""
     if payload.complaint_id is not None and actor.role == Role.OFFICER:
         raise AuthorizationError(
             "Officers cannot re-evaluate policy decisions for existing complaints."
         )
+    if payload.complaint_id is not None and actor.department_code:
+        await workflow_service.enforce_complaint_department_scope(actor, payload.complaint_id)
     req_id = getattr(request.state, "request_id", None) or request_id_var.get()
     req_actor_type = ActorType.AI_SYSTEM if actor.role == Role.AI_SYSTEM else ActorType.USER
     comp_id = (
@@ -77,9 +85,12 @@ async def get_policy_decision(
         Depends(require_roles(Role.OFFICER, Role.SUPERVISOR, Role.ADMIN)),
     ],
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
+    workflow_service: Annotated[ComplaintWorkflowService, Depends(get_complaint_workflow_service)],
 ) -> PolicyDecisionResponse:
     """Retrieve a historical immutable policy decision without exposing protected identity."""
     decision = await policy_service.get_decision(decision_id)
+    if decision.complaint_id is not None and actor.department_code:
+        await workflow_service.enforce_complaint_department_scope(actor, decision.complaint_id)
     resp = PolicyDecisionResponse.from_decision(decision)
     if decision.identity_hiding_required or actor.is_confidential_masked:
         return resp.model_copy(

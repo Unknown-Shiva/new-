@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, desc, select, update
+from sqlalchemy import and_, delete, desc, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -31,6 +31,7 @@ from app.database.tables import (
     categories_table,
     complaints_table,
     conversation_sessions_table,
+    policy_decisions_table,
 )
 from app.models.audit import AuditEntry
 from app.models.complaint import CategoryOption, ComplaintRecord
@@ -503,7 +504,8 @@ class PostgreSQLComplaintRepository:
         *,
         search: str | None = None,
         category_code: str | None = None,
-        assigned_department_code: str | None = None,
+        routed_department_code: str | None = None,
+        urgency: UrgencyLevel | None = None,
         status: ComplaintStatus | None = None,
         originating_channel: Channel | None = None,
         created_after: datetime | None = None,
@@ -517,11 +519,26 @@ class PostgreSQLComplaintRepository:
         conditions = []
         if category_code and category_code.strip():
             conditions.append(complaints_table.c.category_code == category_code.strip().lower())
-        if assigned_department_code and assigned_department_code.strip():
-            conditions.append(
-                complaints_table.c.assigned_department_code
-                == assigned_department_code.strip().lower()
+        if routed_department_code and routed_department_code.strip():
+            # Same rule as routed_department_code_for: assignment, else the intake decision.
+            intake_department = (
+                select(policy_decisions_table.c.selected_department["department_code"].astext)
+                .where(policy_decisions_table.c.complaint_id == complaints_table.c.complaint_id)
+                .order_by(
+                    policy_decisions_table.c.created_at,
+                    policy_decisions_table.c.decision_id,
+                )
+                .limit(1)
+                .scalar_subquery()
             )
+            conditions.append(
+                func.lower(
+                    func.coalesce(complaints_table.c.assigned_department_code, intake_department)
+                )
+                == routed_department_code.strip().lower()
+            )
+        if urgency is not None:
+            conditions.append(complaints_table.c.urgency == urgency.value)
         if status is not None:
             conditions.append(complaints_table.c.status == status.value)
         if originating_channel is not None:
