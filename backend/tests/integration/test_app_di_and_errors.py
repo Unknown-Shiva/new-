@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -142,10 +144,15 @@ def test_missing_service_container_returns_503(
     assert response.json()["code"] == "container_not_initialized"
 
 
-def test_default_module_app_boots_zero_config() -> None:
-    from app.main import app as default_app
+def test_default_module_app_boots_zero_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Away from backend/.env, so a developer's own database setting cannot decide the result.
+    monkeypatch.chdir(tmp_path)
+    for name in ("DATABASE_URL", "PERSISTENCE_BACKEND", "ENVIRONMENT"):
+        monkeypatch.delenv(name, raising=False)
 
-    with TestClient(default_app) as default_client:
+    with TestClient(create_app(settings=Settings())) as default_client:
         health = default_client.get("/health")
         v1_health = default_client.get("/api/v1/health")
         ready = default_client.get("/api/v1/health/ready")

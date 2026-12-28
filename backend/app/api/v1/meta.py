@@ -53,7 +53,7 @@ async def get_authenticated_context(
     exposed_id = mask_identifier(actor.actor_id) if actor.is_confidential_masked else actor.actor_id
     return ActorContextResponse(
         actor_id=exposed_id,
-        role=actor.role,
+        role=Role(actor.role),
         is_confidential_masked=actor.is_confidential_masked,
         scopes=list(actor.scopes),
     )

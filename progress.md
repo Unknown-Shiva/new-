@@ -1,10 +1,10 @@
 # Progress
 
-Updated: 2026-12-24
+Updated: 2026-12-28
 
 ## Objective
 
-Turn the college prototype into TakrarSetu, the Nanded district grievance system and close the gaps against the official brief.
+Turn the prototype into TakrarSetu for Nanded district and close the gaps against the brief.
 
 ## Done
 
@@ -16,7 +16,7 @@ Turn the college prototype into TakrarSetu, the Nanded district grievance system
 - Landing page rewritten for the district, with a new opening film and 13 new photos.
 - All other pages redesigned to match it, on phone and desktop.
 - Developer sign-in without a password, for development only.
-- Old report files removed. Specifications written and guides updated.
+- Specifications written and guides updated.
 
 Faults found and fixed on the way:
 
@@ -26,13 +26,19 @@ Faults found and fixed on the way:
 - The Admin page crashed on real data.
 - "Too many requests" replies looked like a connection fault in the browser.
 - After a citizen confirmed a protected case, the pages did not show that a supervisor must close it.
+- The real AI provider was never told the required fields, so it would always fall back to manual.
+- Every case needed a supervisor, because the AI confidence was dropped at submission.
+- Old cases left a department queue after 500 newer ones, and the queue was slow.
+- A supervisor could add a policy decision to another department's case.
+- A retried web form filed the complaint twice. The Docker worker healthcheck never passed.
 
-## Verified on 2026-12-24
+## Verified on 2026-12-28
 
-- Backend: 226 tests pass (unit and PostgreSQL integration), `ruff` and `mypy` clean.
-- Frontend: lint, types, 9 tests and the production build pass.
-- In the browser, one full case: report, question, answer, fix, rejection, second fix, confirmation, supervisor closure.
-- All pages opened at 1440 and 390 pixels wide without errors or sideways scrolling.
+- Backend: 267 tests pass (unit and PostgreSQL integration), `ruff` and `mypy` clean.
+- Frontend: lint, types, 12 tests and the production build pass.
+- In the browser: a lost reply and a retry store one complaint, and a routine case resolves when the citizen confirms.
+- On 2026-12-24, in the browser, one full case: report, question, answer, fix, rejection, second fix, confirmation, supervisor closure.
+- On 2026-12-24, all pages opened at 1440 and 390 pixels wide without errors or sideways scrolling.
 
 ## Not verified
 
@@ -54,5 +60,3 @@ Faults found and fixed on the way:
 3. Mock webhook and work-order sender; sentiment, severity and affected population.
 4. Train the SLA model on the official history.
 5. Public trace link. Department and time limit on the citizen pages (the citizen API does not return them).
-
-Small fix waiting: `docker-compose.yml` passes `AI_API_KEY` and `AI_BASE_URL` only to the worker.

@@ -903,6 +903,7 @@ class TelegramUpdateHandler:
                 update={
                     "state": ConversationState.CONFIRMATION,
                     "description": cleaned,
+                    "ai_decision_id": None,  # it was scored on the old text
                     "original_message": session.original_message or cleaned,
                     "return_to_confirmation": False,
                     "updated_at": now,
@@ -916,6 +917,7 @@ class TelegramUpdateHandler:
             update={
                 "state": ConversationState.CATEGORY,
                 "description": cleaned,
+                "ai_decision_id": None,
                 "return_to_confirmation": False,
                 "updated_at": now,
             }
@@ -1639,6 +1641,7 @@ class TelegramUpdateHandler:
                 "intake_mode": "manual",
                 "language": lang,
                 "description": valid_desc,
+                "ai_decision_id": None,
                 "original_message": orig,
                 "location": known_location,
                 "pending_clarification_field": None,

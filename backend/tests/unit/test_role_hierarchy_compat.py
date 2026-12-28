@@ -34,6 +34,7 @@ _TEST_ISSUER = "hackfusion-api"
 
 def _sign_hs256_jwt(claims: dict[str, object], *, secret: str = _TEST_SECRET) -> str:
     """Create a genuinely signed HS256 JWT without altering production code."""
+
     def _b64(data: bytes) -> str:
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -59,7 +60,7 @@ def test_canonical_roles_contain_exact_six_human_roles() -> None:
     }
     assert {r.value for r in CanonicalRole} == expected
     assert len(HUMAN_CANONICAL_ROLES) == 6
-    assert HUMAN_CANONICAL_ROLES == frozenset(CanonicalRole)
+    assert frozenset(CanonicalRole) == HUMAN_CANONICAL_ROLES
 
 
 @pytest.mark.parametrize(

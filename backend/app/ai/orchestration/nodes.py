@@ -39,7 +39,7 @@ from app.core.config import Settings
 from app.core.errors import ServiceUnavailableError
 from app.core.logging import APP_LOGGER_NAME
 from app.models.enums import ActorType, Language
-from app.policy.models import PolicyEvaluationInput
+from app.policy.models import AI_TRIAGE_POLICY_COMPONENT_ID, PolicyEvaluationInput
 from app.services.policy_service import PolicyService
 
 _node_logger = logging.getLogger(f"{APP_LOGGER_NAME}.ai.nodes")
@@ -433,6 +433,11 @@ class TriageWorkflowNodes:
             str(prior["taluka"]) if prior.get("taluka") else None
         )
 
+        # A sensitive text under a routine category must reach a person, so it earns no confidence.
+        confidence = classification.confidence if classification else None
+        if extraction is not None and extraction.sensitive_content_detected:
+            confidence = None
+
         # Pass category_code into PolicyService; unvalidated or fallback categories
         # without an authoritative policy row are handled fail-closed by PolicyService.
         eval_input = PolicyEvaluationInput(
@@ -441,10 +446,10 @@ class TriageWorkflowNodes:
             subcategory_code=classification.subcategory_code if classification else None,
             jurisdiction=jurisdiction,
             taluka=taluka,
-            classification_confidence=classification.confidence if classification else None,
+            classification_confidence=confidence,
             requested_by_actor_id=str(prior.get("actor_id", "system:ai_triage")),
             requested_by_actor_type=ActorType.AI_SYSTEM,
-            requested_by_component_id="ai_triage_orchestrator",
+            requested_by_component_id=AI_TRIAGE_POLICY_COMPONENT_ID,
             protected_identity_ref=prior.get("protected_identity_ref"),
         )
         try:

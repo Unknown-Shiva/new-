@@ -595,15 +595,19 @@ class PostgreSQLPredictionRepository:
         stmt = (
             select(policy_decisions_table)
             .where(policy_decisions_table.c.complaint_id == complaint_id)
-            .order_by(desc(policy_decisions_table.c.created_at))
-            .limit(1)
+            .order_by(
+                desc(policy_decisions_table.c.created_at),
+                desc(policy_decisions_table.c.decision_id),
+            )
         )
         try:
             async with self._db.session_scope() as (session, _):
-                row = (await session.execute(stmt)).mappings().one_or_none()
-                if row is None:
+                rows = (await session.execute(stmt)).mappings().all()
+                if not rows:
                     return None
-                raw_sel: Any = row["selected_department"]
+                row = rows[0]
+                # The intake decision owns routing; see routed_department_code_for.
+                raw_sel: Any = rows[-1]["selected_department"]
                 dept_code: str | None = None
                 if isinstance(raw_sel, dict) and raw_sel.get("department_code"):
                     dept_code = str(raw_sel["department_code"])

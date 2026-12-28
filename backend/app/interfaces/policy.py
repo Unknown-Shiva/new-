@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol
 from uuid import UUID
 
@@ -54,4 +55,11 @@ class PolicyRepository(Protocol):
         offset: int = 0,
     ) -> tuple[PolicyDecision, ...]:
         """List historical decisions associated with a canonical complaint ID."""
+        ...
+
+    async def list_decisions_for_complaints(
+        self,
+        complaint_ids: Sequence[str],
+    ) -> dict[str, tuple[PolicyDecision, ...]]:
+        """Map each complaint ID that has decisions to all of them, newest first."""
         ...

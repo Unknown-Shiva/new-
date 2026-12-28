@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from app.core.config import Settings
 from app.core.errors import AuthorizationError, ConflictError, NotFoundError, ValidationAppError
@@ -32,7 +33,7 @@ from app.models.enums import (
 )
 from app.models.ids import generate_complaint_id, parse_complaint_id
 from app.models.observability import TelemetryEventRecord
-from app.policy.models import PolicyEvaluationInput
+from app.policy.models import AI_TRIAGE_POLICY_COMPONENT_ID, PolicyEvaluationInput
 from app.schemas.complaint import ComplaintCreateRequest
 from app.services.policy_service import PolicyService
 
@@ -268,6 +269,37 @@ class ComplaintService:
             )
         return cleaned
 
+    async def _recorded_ai_confidence(
+        self,
+        *,
+        ai_decision_id: str | None,
+        channel_ref: str,
+        category_code: str,
+    ) -> float | None:
+        """Return the confidence our own triage stored for this citizen and category.
+
+        A client may name a decision but never supply the score. Any mismatch returns None,
+        which sends the complaint to human review.
+        """
+        if self._policy_service is None or not ai_decision_id:
+            return None
+        try:
+            decision = await self._policy_service.get_decision(UUID(ai_decision_id))
+        except (ValueError, NotFoundError):
+            return None
+        owner = mask_identifier(
+            channel_ref, visible_tail=2 if decision.identity_hiding_required else 4
+        )
+        if (
+            decision.requested_by_actor_type != ActorType.AI_SYSTEM
+            or decision.requested_by_component_id != AI_TRIAGE_POLICY_COMPONENT_ID
+            or decision.complaint_id is not None
+            or decision.category_code != category_code
+            or decision.protected_identity_preview != owner
+        ):
+            return None
+        return decision.confidence_input
+
     async def create_complaint(
         self,
         payload: ComplaintCreateRequest,
@@ -311,6 +343,12 @@ class ComplaintService:
         description = self.validate_description(payload.description)
         location = self.validate_location(payload.location)
 
+        ai_confidence = await self._recorded_ai_confidence(
+            ai_decision_id=payload.ai_decision_id,
+            channel_ref=channel_ref,
+            category_code=category.code,
+        )
+
         now = self._clock.now_utc()
         complaint_id = generate_complaint_id(issued_at=now)
         masked_ref = mask_identifier(channel_ref)
@@ -335,6 +373,7 @@ class ComplaintService:
 
         policy_dept: str | None = None
         policy_sensitive = False
+        policy_human_review = True
         async with self._tx.transaction():
             persisted = await self._repository.create(record)
             if persisted.complaint_id == complaint_id:
@@ -371,7 +410,7 @@ class ComplaintService:
                             complaint_id=persisted.complaint_id,
                             category_code=persisted.category_code,
                             subcategory_code=category.subcategory_code,
-                            classification_confidence=None,
+                            classification_confidence=ai_confidence,
                             requested_by_actor_id=(
                                 f"{persisted.originating_channel.value}:{masked_ref}"
                             ),
@@ -383,6 +422,7 @@ class ComplaintService:
                     if decision.selected_department is not None:
                         policy_dept = decision.selected_department.department_code
                     policy_sensitive = decision.sensitive
+                    policy_human_review = decision.requires_human_review
             if persisted.complaint_id == complaint_id and self._realtime_broker is not None:
                 broker = self._realtime_broker
                 comp_ref = persisted
@@ -470,9 +510,7 @@ class ComplaintService:
                             provider_name="internal",
                             model_name=self._settings.policy_version,
                             output_summary={
-                                "requires_human_review": (
-                                    persisted.status.value == "awaiting_review"
-                                ),
+                                "requires_human_review": policy_human_review,
                                 "selected_department": policy_dept,
                             },
                             started_at=now,

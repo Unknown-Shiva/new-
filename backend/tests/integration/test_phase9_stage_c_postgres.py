@@ -20,6 +20,7 @@ from app.api.container import build_default_container
 from app.core.config import Settings
 from app.core.security import ActorContext
 from app.database.url import build_asyncpg_engine_config
+from app.master_data.official_dataset import convert_categories, convert_departments
 from app.models.enums import (
     Channel,
     Language,
@@ -38,7 +39,9 @@ from app.models.prediction import (
     RiskLevel,
 )
 from app.notifications.channels import TelegramNotificationSender
+from app.policy.models import PolicyEvaluationInput
 from app.schemas.complaint import ComplaintCreateRequest
+from app.schemas.master_data import MasterDataImportRequest
 from app.worker import run_worker_iteration
 from tests.integration.pg_reset import reset_tables_for_test
 
@@ -334,3 +337,78 @@ async def test_c3_c13_c14_postgres_notifications_recommendations_worker_and_afte
         assert hb2 is not None and hb2.iterations == 2
     finally:
         await container2.aclose()
+
+
+async def test_postgres_department_queue_uses_intake_decision_then_assignment(
+    pg_stage_c_settings: Settings,
+) -> None:
+    """The SQL department filter must agree with routed_department_code_for."""
+    container = build_default_container(pg_stage_c_settings)
+    assert container.database_manager is not None
+    container.database_manager.initialize()
+    data = BACKEND_DIR.parent / "datasets" / "official"
+    try:
+        loaded = await container.master_data_service.validate_or_import(
+            MasterDataImportRequest(
+                departments_csv=convert_departments(
+                    (data / "department_directory.csv").read_text(encoding="utf-8-sig")
+                ),
+                categories_csv=convert_categories(
+                    (data / "grievance_category_master.csv").read_text(encoding="utf-8-sig")
+                ),
+                source_version="queue-test",
+                update_strategy="overwrite",
+                dry_run=False,
+            ),
+            actor_id="test",
+        )
+        assert loaded.valid
+
+        async def file(category: str, urgency: UrgencyLevel) -> str:
+            record = await container.complaint_service.create_complaint(
+                ComplaintCreateRequest(
+                    originating_channel=Channel.WEB,
+                    channel_user_ref="queue-citizen",
+                    language=Language.EN,
+                    category_code=category,
+                    description="A problem that needs the department to act",
+                    location="Nanded",
+                    urgency=urgency,
+                    confirmed_by_submitter=True,
+                )
+            )
+            return record.complaint_id
+
+        water = await file("c004", UrgencyLevel.HIGH)
+        road = await file("c001", UrgencyLevel.NORMAL)
+        await container.policy_service.evaluate(
+            PolicyEvaluationInput(
+                complaint_id=road, category_code="c004", requested_by_actor_id="ADM-1"
+            )
+        )
+        repo = container.complaint_repository
+
+        async def queue(dept: str, **filters: UrgencyLevel) -> set[str]:
+            rows = await repo.list_filtered(routed_department_code=dept, **filters)
+            return {row.complaint_id for row in rows}
+
+        assert await queue("D002") == {water}
+        assert await queue("d001") == {road}
+        assert await queue("d002", urgency=UrgencyLevel.NORMAL) == set()
+
+        grouped = await container.policy_repository.list_decisions_for_complaints([water, road])
+        single = await container.policy_repository.list_decisions_for_complaint(road)
+        assert grouped[road] == single
+        assert len(grouped[road]) == 2
+        context = await container.prediction_repository.get_complaint_policy_context(road)
+        assert context is not None and context.department_code == "d001"
+
+        admin = ActorContext(actor_id="ADM-1", role=Role.ADMIN)
+        workflow = container.complaint_workflow_service
+        await workflow.assign_complaint(admin, complaint_id=road, department_code="d002")
+        assert await queue("d002") == {water, road}
+        officer = ActorContext(actor_id="OFF-W", role=Role.OFFICER, department_code="d002")
+        assert len(await workflow.list_staff_complaints(officer)) == 2
+        assert (await workflow.get_dashboard_summary(officer)).total_complaints == 2
+    finally:
+        await container.aclose()

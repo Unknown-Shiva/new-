@@ -869,6 +869,7 @@ class WhatsAppUpdateHandler:
                     update={
                         "state": ConversationState.CATEGORY,
                         "description": valid_desc,
+                        "ai_decision_id": None,  # it was scored on the old text
                         "original_message": msg.original_message or valid_desc,
                         "updated_at": now,
                     }
@@ -1221,6 +1222,7 @@ class WhatsAppUpdateHandler:
                         "intake_mode": "manual",
                         "language": lang,
                         "description": valid_desc,
+                        "ai_decision_id": None,
                         "original_message": session.original_message or msg.original_message,
                         "updated_at": now,
                     }

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Protocol
 
 from app.models.complaint import CategoryOption, ComplaintRecord
-from app.models.enums import Channel, ComplaintStatus
+from app.models.enums import Channel, ComplaintStatus, UrgencyLevel
 
 
 class CategoryRepository(Protocol):
@@ -69,7 +69,8 @@ class ComplaintRepository(Protocol):
         *,
         search: str | None = None,
         category_code: str | None = None,
-        assigned_department_code: str | None = None,
+        routed_department_code: str | None = None,
+        urgency: UrgencyLevel | None = None,
         status: ComplaintStatus | None = None,
         originating_channel: Channel | None = None,
         created_after: datetime | None = None,
@@ -77,7 +78,11 @@ class ComplaintRepository(Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> Sequence[ComplaintRecord]:
-        """List staff-accessible complaints with optional operational filters."""
+        """List staff-accessible complaints with optional operational filters.
+
+        The routed department is the assigned one or, before assignment, the one the
+        intake policy decision selected.
+        """
         ...
 
     async def assign_complaint(

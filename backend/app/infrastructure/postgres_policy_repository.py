@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -335,3 +336,37 @@ class PostgreSQLPolicyRepository:
                 "Database service is temporarily unavailable.",
                 code="database_unavailable",
             ) from exc
+
+    async def list_decisions_for_complaints(
+        self,
+        complaint_ids: Sequence[str],
+    ) -> dict[str, tuple[PolicyDecision, ...]]:
+        """Map each complaint ID that has decisions to all of them, newest first."""
+        if not complaint_ids:
+            return {}
+        stmt = (
+            select(policy_decisions_table)
+            .where(policy_decisions_table.c.complaint_id.in_(complaint_ids))
+            .order_by(
+                desc(policy_decisions_table.c.created_at),
+                desc(policy_decisions_table.c.decision_id),
+            )
+        )
+        try:
+            async with self._db.session_scope() as (session, _):
+                rows = (await session.execute(stmt)).mappings().all()
+        except ServiceUnavailableError:
+            raise
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            _repo_logger.error(
+                "Failed listing policy decisions for complaints",
+                extra={"context": {"error_type": type(exc).__name__}},
+            )
+            raise ServiceUnavailableError(
+                "Database service is temporarily unavailable.",
+                code="database_unavailable",
+            ) from exc
+        grouped: dict[str, list[PolicyDecision]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["complaint_id"]), []).append(_row_to_policy_decision(row))
+        return {cid: tuple(items) for cid, items in grouped.items()}

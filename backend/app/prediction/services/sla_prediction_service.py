@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -87,6 +89,15 @@ class SLAAnalyticsOverview(BaseModel):
     risk_distribution: dict[str, int]
     items: tuple[SLAAnalyticsItem, ...] = ()
     note: str
+
+
+@dataclass(frozen=True, slots=True)
+class SLAWorkload:
+    """District-wide inputs that are the same for every prediction made in one request."""
+
+    historical_cases: Sequence[HistoricalCaseRecord]
+    complaints: Sequence[ComplaintRecord]
+    incident_counts: dict[str, int]
 
 
 class SLAPredictionService:
@@ -249,6 +260,14 @@ class SLAPredictionService:
             factors.append("Within normal category workload and historical resolution parameters")
         return tuple(factors)
 
+    async def load_workload(self) -> SLAWorkload:
+        """Load the shared inputs once, for callers that predict many complaints."""
+        return SLAWorkload(
+            historical_cases=await self._pred_repo.list_all_historical_cases(limit=5000),
+            complaints=await self._pred_repo.list_all_complaints(limit=2000),
+            incident_counts=await self._pred_repo.get_complaint_incident_counts(),
+        )
+
     async def predict_for_complaint(
         self,
         complaint_id: str,
@@ -259,6 +278,7 @@ class SLAPredictionService:
         taluka: str | None = None,
         persist: bool = True,
         request_id: str | None = None,
+        workload: SLAWorkload | None = None,
     ) -> SLAPredictionRecord:
         """Produce versioned SLA prediction distinguishing factual breach vs probability."""
         cleaned_id = complaint_id.strip().upper()
@@ -277,7 +297,7 @@ class SLAPredictionService:
             _,
         ) = await self._resolve_department_and_sla(
             complaint,
-            explicit_department=department_code,
+            explicit_department=department_code or complaint.assigned_department_code,
         )
         eff_juris = jurisdiction or policy_juris
         eff_taluka = taluka or policy_taluka
@@ -335,13 +355,12 @@ class SLAPredictionService:
             await self._record_prediction_audit_and_trace(record, actor_id, persist, request_id)
             return record
 
-        hist_cases = await self._pred_repo.list_all_historical_cases(limit=5000)
-        all_complaints = await self._pred_repo.list_all_complaints(limit=2000)
-        inc_counts = await self._pred_repo.get_complaint_incident_counts()
+        if workload is None:
+            workload = await self.load_workload()
 
         open_statuses = {ComplaintStatus.AWAITING_REVIEW, ComplaintStatus.UNDER_REVIEW}
         active_backlog = 0
-        for comp_item in all_complaints:
+        for comp_item in workload.complaints:
             if comp_item.complaint_id == cleaned_id or comp_item.status not in open_statuses:
                 continue
             item_cat = comp_item.category_code.strip().lower()
@@ -361,11 +380,11 @@ class SLAPredictionService:
             urgency=complaint.urgency.value,
             reported_at=complaint.created_at,
             sla_target_days=sla_days,
-            incident_complaint_count=inc_counts.get(cleaned_id, 0),
+            incident_complaint_count=workload.incident_counts.get(cleaned_id, 0),
         )
         snapshot = extract_point_in_time_features(
             obs,
-            historical_cases=hist_cases,
+            historical_cases=workload.historical_cases,
             active_department_backlog=active_backlog,
             reference_time=now,
             fallback_sla_days=self._settings.prediction_default_sla_days,
@@ -572,11 +591,13 @@ class SLAPredictionService:
         insufficient_cnt = 0
         items: list[SLAAnalyticsItem] = []
 
+        workload = await self.load_workload() if active else None
         for comp in active:
             pred = await self.predict_for_complaint(
                 comp.complaint_id,
                 actor_id=actor_id,
                 persist=False,
+                workload=workload,
             )
             sla_days = pred.sla_target_days or float(self._settings.prediction_default_sla_days)
             elapsed = max(

@@ -47,9 +47,11 @@ Checked in this order. Each result stores its reasons.
 1. Automatic rejection is always blocked.
 2. Unknown or inactive category: human review, no department guessed.
 3. Sensitive category: human review, identity masked, no automatic closure.
-4. Confidence missing or below 0.75: human review.
+4. Confidence missing or below 0.75: human review. The score comes only from the stored triage decision that `ai_decision_id` names, for the same citizen and category. Clients cannot send a score. Text the AI marks sensitive gets no score.
 5. Department from the active mapping. No match: unassigned queue.
 6. Automatic resolution is allowed only if the category allows it and every check above passed.
+
+Until a case is assigned, its first decision sets the department for access, queues and events. A later evaluation does not move it; an assignment does.
 
 A complaint that was once marked sensitive cannot be made less sensitive by a later decision.
 

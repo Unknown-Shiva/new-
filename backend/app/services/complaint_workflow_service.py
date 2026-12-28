@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -31,15 +32,18 @@ from app.models.enums import (
     NotificationChannel,
     NotificationEventType,
     Role,
+    UrgencyLevel,
 )
 from app.models.ids import parse_complaint_id
 from app.models.phase8 import ComplaintCommunicationRecord
 from app.models.prediction import RiskLevel
 from app.notifications.service import UnifiedNotificationService
-from app.policy.models import PolicyDecision
+from app.policy.models import PolicyDecision, routed_department_code_for
 from app.prediction.services.prioritization_service import PrioritizationService
-from app.prediction.services.sla_prediction_service import SLAPredictionService
+from app.prediction.services.sla_prediction_service import SLAPredictionService, SLAWorkload
 from app.realtime.broker import RealtimeEventBroker
+
+_SCAN_BATCH_SIZE = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,12 +107,6 @@ def _is_sensitive_or_review_protected(
         any(bool(d.requires_human_review) for d in decisions),
         any(bool(d.identity_hiding_required) for d in decisions),
     )
-
-
-def _decision_department_code(decision: PolicyDecision | None) -> str | None:
-    if decision is None or decision.selected_department is None:
-        return None
-    return decision.selected_department.department_code.strip().lower()
 
 
 def _has_valid_citizen_confirmation(record: ComplaintRecord) -> bool:
@@ -203,15 +201,7 @@ class ComplaintWorkflowService:
             return
         if actor.role not in {Role.OFFICER, Role.SUPERVISOR} or not actor.department_code:
             return
-        caller_dept = actor.department_code.strip().lower()
-        assigned_dept = (
-            record.assigned_department_code.strip().lower()
-            if record.assigned_department_code
-            else None
-        )
-        policy_dept = _decision_department_code(decisions[-1]) if decisions else None
-        effective_dept = assigned_dept or policy_dept
-        if effective_dept is None or effective_dept != caller_dept:
+        if routed_department_code_for(record, decisions) != actor.department_code.strip().lower():
             raise AuthorizationError(
                 "Complaint belongs to a different department outside your assigned scope."
             )
@@ -245,6 +235,29 @@ class ComplaintWorkflowService:
         if actor.scoped_complaint_id and record.complaint_id != actor.scoped_complaint_id:
             raise AuthorizationError("Session token is not authorized for this complaint.")
 
+    async def _scan_with_decisions(
+        self,
+        **filters: Any,
+    ) -> AsyncIterator[tuple[ComplaintRecord, tuple[PolicyDecision, ...]]]:
+        """Yield every matching complaint, newest first, with its policy decisions."""
+        offset = 0
+        while True:
+            batch = await self._complaints.list_filtered(
+                **filters, limit=_SCAN_BATCH_SIZE, offset=offset
+            )
+            decisions = (
+                await self._policy_repo.list_decisions_for_complaints(
+                    [rec.complaint_id for rec in batch]
+                )
+                if self._policy_repo is not None
+                else {}
+            )
+            for rec in batch:
+                yield rec, decisions.get(rec.complaint_id, ())
+            if len(batch) < _SCAN_BATCH_SIZE:
+                return
+            offset += _SCAN_BATCH_SIZE
+
     async def get_dashboard_summary(self, actor: ActorContext) -> OfficerDashboardSummary:
         """Compute live operational dashboard counts scoped to the caller."""
         now = self._clock.now_utc()
@@ -253,38 +266,11 @@ class ComplaintWorkflowService:
             if actor.role in {Role.OFFICER, Role.SUPERVISOR} and actor.department_code
             else None
         )
-        all_records = await self._complaints.list_filtered(
-            assigned_department_code=None,
-            limit=1000 if scoped_dept is not None else 500,
-            offset=0,
-        )
+        records: list[ComplaintRecord] = []
         decisions_by_cid: dict[str, tuple[PolicyDecision, ...]] = {}
-        if self._policy_repo is not None:
-            for rec in all_records:
-                decisions_by_cid[
-                    rec.complaint_id
-                ] = await self._policy_repo.list_decisions_for_complaint(
-                    rec.complaint_id, limit=10_000
-                )
-        if scoped_dept is not None:
-            records = tuple(
-                rec
-                for rec in all_records
-                if (
-                    (
-                        rec.assigned_department_code
-                        or (
-                            _decision_department_code(decisions_by_cid[rec.complaint_id][-1])
-                            if decisions_by_cid.get(rec.complaint_id)
-                            else None
-                        )
-                    )
-                    or ""
-                ).lower()
-                == scoped_dept
-            )
-        else:
-            records = tuple(all_records)
+        async for rec, decs in self._scan_with_decisions(routed_department_code=scoped_dept):
+            records.append(rec)
+            decisions_by_cid[rec.complaint_id] = decs
         open_statuses = {
             ComplaintStatus.AWAITING_REVIEW,
             ComplaintStatus.UNDER_REVIEW,
@@ -307,10 +293,10 @@ class ComplaintWorkflowService:
 
         awaiting_human_review = 0
         for rec in records:
-            if rec.status in open_statuses:
-                decs = decisions_by_cid.get(rec.complaint_id, ())
-                if decs and decs[0].requires_human_review:
-                    awaiting_human_review += 1
+            if rec.status in open_statuses and any(
+                d.requires_human_review for d in decisions_by_cid[rec.complaint_id]
+            ):
+                awaiting_human_review += 1
 
         overdue_count = 0
         high_risk_count = 0
@@ -326,12 +312,14 @@ class ComplaintWorkflowService:
                         "high", 0
                     ) + sla_overview.risk_distribution.get("critical", 0)
                 else:
+                    workload = await self._sla_service.load_workload()
                     for rec in records:
                         if rec.status in open_statuses:
                             pred = await self._sla_service.predict_for_complaint(
                                 rec.complaint_id,
                                 actor_id=actor.actor_id,
                                 persist=False,
+                                workload=workload,
                             )
                             if pred.is_already_overdue:
                                 overdue_count += 1
@@ -417,64 +405,52 @@ class ComplaintWorkflowService:
                 )
             effective_dept = actor.department_code
 
-        raw = await self._complaints.list_filtered(
+        required_dept = effective_dept.strip().lower() if effective_dept else None
+        try:
+            urg_filter = (
+                UrgencyLevel(urgency.strip().lower()) if urgency and urgency.strip() else None
+            )
+        except ValueError:
+            return ()
+        norm_sla = sla_state.strip().lower() if sla_state else None
+
+        items: list[StaffComplaintSummaryItem] = []
+        workload: SLAWorkload | None = None
+        matched = 0
+        async for rec, decs in self._scan_with_decisions(
             search=search,
             category_code=category_code,
-            assigned_department_code=None,
+            routed_department_code=required_dept,
+            urgency=urg_filter,
             status=status,
             originating_channel=originating_channel,
             created_after=created_after,
             created_before=created_before,
-            limit=max(limit + offset, 500),
-            offset=0,
-        )
-
-        items: list[StaffComplaintSummaryItem] = []
-        urg_filter = urgency.strip().lower() if urgency and urgency.strip() else None
-
-        required_dept = effective_dept.strip().lower() if effective_dept else None
-
-        for rec in raw:
-            if urg_filter is not None and rec.urgency.value != urg_filter:
-                continue
-
-            decs: tuple[PolicyDecision, ...] = (
-                await self._policy_repo.list_decisions_for_complaint(
-                    rec.complaint_id, limit=10_000
-                )
-                if self._policy_repo is not None
-                else ()
-            )
+        ):
             is_sensitive, req_human, hide_id = _is_sensitive_or_review_protected(decs)
             if requires_human_review is not None and req_human != requires_human_review:
                 continue
 
-            assigned_dept = rec.assigned_department_code or (
-                _decision_department_code(decs[-1]) if decs else None
-            )
-            if required_dept is not None and (
-                not assigned_dept or assigned_dept.lower() != required_dept
-            ):
-                continue
-
-            incident_id_str: str | None = None
-            linked = await self._list_incidents_for_complaint(rec.complaint_id)
-            if linked:
-                incident_id_str = str(linked[0].incident_id)
-            if incident_linked is True and incident_id_str is None:
-                continue
-            if incident_linked is False and incident_id_str is not None:
+            # Rows before the requested page only need counting, so skip the costly lookups.
+            before_page = matched < offset
+            linked: tuple[Any, ...] = ()
+            if incident_linked is not None or not before_page:
+                linked = await self._list_incidents_for_complaint(rec.complaint_id)
+            if incident_linked is not None and bool(linked) != incident_linked:
                 continue
 
             sla_risk: str | None = None
             sla_prob: float | None = None
             overdue = False
-            if self._sla_service is not None:
+            if self._sla_service is not None and (norm_sla is not None or not before_page):
                 try:
+                    if workload is None:
+                        workload = await self._sla_service.load_workload()
                     pred = await self._sla_service.predict_for_complaint(
                         rec.complaint_id,
                         actor_id=actor.actor_id,
                         persist=False,
+                        workload=workload,
                     )
                     sla_risk = pred.risk_level.value
                     sla_prob = pred.sla_breach_probability
@@ -482,16 +458,17 @@ class ComplaintWorkflowService:
                 except Exception:
                     sla_risk = None
 
-            if sla_state:
-                norm_sla = sla_state.strip().lower()
-                if norm_sla == "overdue" and not overdue:
-                    continue
-                if norm_sla == "high_risk" and sla_risk not in {
-                    RiskLevel.HIGH.value,
-                    RiskLevel.CRITICAL.value,
-                }:
-                    continue
+            if norm_sla == "overdue" and not overdue:
+                continue
+            if norm_sla == "high_risk" and sla_risk not in {
+                RiskLevel.HIGH.value,
+                RiskLevel.CRITICAL.value,
+            }:
+                continue
 
+            matched += 1
+            if before_page:
+                continue
             items.append(
                 StaffComplaintSummaryItem(
                     record=rec,
@@ -499,16 +476,18 @@ class ComplaintWorkflowService:
                     is_sensitive=is_sensitive,
                     requires_human_review=req_human,
                     requires_identity_hiding=hide_id,
-                    assigned_department_code=assigned_dept,
+                    assigned_department_code=routed_department_code_for(rec, decs),
                     assigned_officer_id=rec.assigned_officer_id,
-                    incident_id=incident_id_str,
+                    incident_id=str(linked[0].incident_id) if linked else None,
                     sla_risk_level=sla_risk,
                     sla_breach_probability=sla_prob,
                     is_already_overdue=overdue,
                 )
             )
+            if len(items) >= limit:
+                break
 
-        return tuple(items[offset : offset + limit])
+        return tuple(items)
 
     async def get_staff_complaint_detail(
         self,
@@ -762,10 +741,10 @@ class ComplaintWorkflowService:
                 "Sensitive or mandatory human-review complaints require Supervisor or Admin "
                 "sign-off to resolve or close."
             )
-        if (
-            new_status in {ComplaintStatus.RESOLVED, ComplaintStatus.CLOSED}
-            and not _has_valid_citizen_confirmation(record)
-        ):
+        if new_status in {
+            ComplaintStatus.RESOLVED,
+            ComplaintStatus.CLOSED,
+        } and not _has_valid_citizen_confirmation(record):
             raise ConflictError(
                 "Complaints cannot be resolved or closed without prior citizen resolution "
                 "confirmation.",
@@ -777,9 +756,7 @@ class ComplaintWorkflowService:
                 f"to '{new_status.value}'.",
                 code="invalid_status_transition",
             )
-        effective_dept = record.assigned_department_code or (
-            _decision_department_code(decs[0]) if decs else None
-        )
+        effective_dept = routed_department_code_for(record, decs)
 
         now = self._clock.now_utc()
         async with self._tx.transaction():
@@ -938,9 +915,7 @@ class ComplaintWorkflowService:
                     metadata={"communication_id": str(saved.id)},
                 )
             )
-            effective_dept_req = updated.assigned_department_code or (
-                _decision_department_code(decs[0]) if decs else None
-            )
+            effective_dept_req = routed_department_code_for(updated, decs)
             self._schedule_realtime_post_commit(
                 event_type="complaint.clarification_requested",
                 complaint_id=updated.complaint_id,
@@ -1021,12 +996,12 @@ class ComplaintWorkflowService:
                 )
             )
 
-        effective_dept = updated.assigned_department_code
-        if effective_dept is None and self._policy_repo is not None:
-            clar_decs = await self._policy_repo.list_decisions_for_complaint(
-                cleaned, limit=10_000
-            )
-            effective_dept = _decision_department_code(clar_decs[0]) if clar_decs else None
+        clar_decs = (
+            await self._policy_repo.list_decisions_for_complaint(cleaned, limit=10_000)
+            if self._policy_repo is not None
+            else ()
+        )
+        effective_dept = routed_department_code_for(updated, clar_decs)
 
         if self._notifications is not None:
             staff_recipient = updated.assigned_officer_id or "officer-queue"
@@ -1128,9 +1103,7 @@ class ComplaintWorkflowService:
                 request_id=request_id,
             )
         if self._realtime is not None:
-            effective_dept_pr = updated.assigned_department_code or (
-                _decision_department_code(decs[0]) if decs else None
-            )
+            effective_dept_pr = routed_department_code_for(updated, decs)
             await self._realtime.publish(
                 event_type="complaint.resolution_proposed",
                 complaint_id=updated.complaint_id,
@@ -1220,9 +1193,7 @@ class ComplaintWorkflowService:
                 request_id=request_id,
             )
         if self._realtime is not None:
-            effective_dept_rc = updated.assigned_department_code or (
-                _decision_department_code(decs[0]) if decs else None
-            )
+            effective_dept_rc = routed_department_code_for(updated, decs)
             await self._realtime.publish(
                 event_type="complaint.resolution_confirmed",
                 complaint_id=updated.complaint_id,
@@ -1322,10 +1293,15 @@ class ComplaintWorkflowService:
                 request_id=request_id,
             )
         if self._realtime is not None:
+            decs = (
+                await self._policy_repo.list_decisions_for_complaint(cleaned, limit=10_000)
+                if self._policy_repo is not None
+                else ()
+            )
             await self._realtime.publish(
                 event_type="complaint.reopened",
                 complaint_id=updated.complaint_id,
-                department_code=updated.assigned_department_code,
+                department_code=routed_department_code_for(updated, decs),
                 target_roles=(Role.OFFICER, Role.SUPERVISOR, Role.ADMIN, Role.STUDENT),
                 target_actor_ids=(updated.channel_user_ref,),
                 payload={
@@ -1361,9 +1337,7 @@ class ComplaintWorkflowService:
                 "Closed complaints cannot be escalated.",
                 code="complaint_closed",
             )
-        effective_dept = record.assigned_department_code or (
-            _decision_department_code(decs[0]) if decs else None
-        )
+        effective_dept = routed_department_code_for(record, decs)
 
         now = self._clock.now_utc()
         entry = ComplaintCommunicationRecord(
