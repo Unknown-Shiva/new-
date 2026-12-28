@@ -32,13 +32,85 @@ class Channel(StrEnum):
 
 
 class Role(StrEnum):
-    """Role-based access control roles across the platform."""
+    """Legacy role-based access control roles kept intact for compatibility."""
 
     STUDENT = "student"
     OFFICER = "officer"
     SUPERVISOR = "supervisor"
     ADMIN = "admin"
     AI_SYSTEM = "ai_system"
+
+
+class CanonicalRole(StrEnum):
+    """Canonical six-tier human role taxonomy for TakrarSetu."""
+
+    CITIZEN = "citizen"
+    LOCAL_OFFICER = "local_officer"
+    LOCAL_SUPERVISOR = "local_supervisor"
+    AUTHORITY_HEAD = "authority_head"
+    COLLECTOR = "collector"
+    SYSTEM_ADMIN = "system_admin"
+
+
+HUMAN_CANONICAL_ROLES: frozenset[CanonicalRole] = frozenset(CanonicalRole)
+
+LEGACY_TO_CANONICAL_ROLE: dict[Role, CanonicalRole] = {
+    Role.STUDENT: CanonicalRole.CITIZEN,
+    Role.OFFICER: CanonicalRole.LOCAL_OFFICER,
+    Role.SUPERVISOR: CanonicalRole.LOCAL_SUPERVISOR,
+    Role.ADMIN: CanonicalRole.SYSTEM_ADMIN,
+}
+
+CANONICAL_TO_LEGACY_ROLE: dict[CanonicalRole, Role] = {
+    CanonicalRole.CITIZEN: Role.STUDENT,
+    CanonicalRole.LOCAL_OFFICER: Role.OFFICER,
+    CanonicalRole.LOCAL_SUPERVISOR: Role.SUPERVISOR,
+    CanonicalRole.SYSTEM_ADMIN: Role.ADMIN,
+}
+
+
+def normalize_role(value: Role | CanonicalRole | str) -> CanonicalRole:
+    """Normalize a legacy or canonical human role value to CanonicalRole.
+
+    Raises ValueError for unknown, empty, or non-human (e.g. ai_system) values.
+    """
+    if isinstance(value, CanonicalRole):
+        return value
+    if isinstance(value, Role):
+        mapped = LEGACY_TO_CANONICAL_ROLE.get(value)
+        if mapped is None:
+            raise ValueError(f"Role '{value.value}' is not a human canonical role.")
+        return mapped
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid role type: {type(value).__name__}.")
+    cleaned = value.strip().lower()
+    if not cleaned:
+        raise ValueError("Role value must not be empty.")
+    try:
+        return CanonicalRole(cleaned)
+    except ValueError:
+        pass
+    try:
+        legacy = Role(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Unknown or invalid role '{value}'.") from exc
+    mapped = LEGACY_TO_CANONICAL_ROLE.get(legacy)
+    if mapped is None:
+        raise ValueError(f"Role '{legacy.value}' is not a human canonical role.")
+    return mapped
+
+
+def to_legacy_role_value(value: Role | CanonicalRole | str) -> Role | None:
+    """Return the corresponding legacy Role for transitional checks, or None if unmapped.
+
+    New canonical roles without a legacy equivalent (authority_head, collector)
+    intentionally return None so existing permission checks fail closed.
+    """
+    try:
+        canonical = normalize_role(value)
+    except ValueError:
+        return None
+    return CANONICAL_TO_LEGACY_ROLE.get(canonical)
 
 
 class ActorType(StrEnum):
