@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -113,11 +115,31 @@ def _row_to_mapping_pair(
 class PostgreSQLMasterDataRepository:
     """Durable PostgreSQL MasterDataRepository with transactional CSV batch ingestion."""
 
-    def __init__(self, db_manager: DatabaseManager) -> None:
+    def __init__(self, db_manager: DatabaseManager, *, cache_ttl_seconds: float = 60.0) -> None:
         self._db = db_manager
+        self._cache_ttl = max(0.0, float(cache_ttl_seconds))
+        self._cache_lock = asyncio.Lock()
+        self._cats_cache: tuple[float, bool, tuple[GrievanceCategoryRecord, ...]] | None = None
+        self._depts_cache: tuple[float, bool, tuple[DepartmentRecord, ...]] | None = None
+        self._maps_cache: (
+            tuple[float, bool, tuple[tuple[CategoryDepartmentMappingRecord, DepartmentRecord], ...]]
+            | None
+        ) = None
+
+    def invalidate_cache(self) -> None:
+        """Clear static master-data caches immediately after imports."""
+        self._cats_cache = None
+        self._depts_cache = None
+        self._maps_cache = None
 
     async def has_authoritative_categories(self) -> bool:
         """Return True when at least one row exists in grievance_categories."""
+        if (
+            self._cats_cache is not None
+            and (time.monotonic() - self._cats_cache[0]) <= self._cache_ttl
+            and bool(self._cats_cache[2])
+        ):
+            return True
         stmt = select(grievance_categories_table.c.id).limit(1)
         try:
             async with self._db.session_scope() as (session, _):
@@ -144,21 +166,43 @@ class PostgreSQLMasterDataRepository:
         """List institutional categories ordered deterministically."""
         if limit < 1 or offset < 0:
             raise ValidationAppError("Pagination bounds must satisfy limit >= 1 and offset >= 0.")
+        now_m = time.monotonic()
+        if (
+            self._cache_ttl > 0
+            and self._cats_cache is not None
+            and self._cats_cache[1] == active_only
+            and (now_m - self._cats_cache[0]) <= self._cache_ttl
+        ):
+            return self._cats_cache[2][offset : offset + limit]
+
+        # When unfiltered active/full table fits within 500 rows, cache entire sorted snapshot.
         stmt = select(grievance_categories_table)
         if active_only:
             stmt = stmt.where(grievance_categories_table.c.is_active.is_(True))
-        stmt = (
-            stmt.order_by(
-                asc(grievance_categories_table.c.category_code),
-                asc(func.coalesce(grievance_categories_table.c.subcategory_code, "")),
-            )
-            .limit(limit)
-            .offset(offset)
+        stmt = stmt.order_by(
+            asc(grievance_categories_table.c.category_code),
+            asc(func.coalesce(grievance_categories_table.c.subcategory_code, "")),
         )
+        if limit > 500 or offset > 0:
+            stmt = stmt.limit(limit).offset(offset)
         try:
-            async with self._db.session_scope() as (session, _):
+            async with self._cache_lock, self._db.session_scope() as (session, _):
+                now_m2 = time.monotonic()
+                if (
+                    limit <= 500
+                    and offset == 0
+                    and self._cache_ttl > 0
+                    and self._cats_cache is not None
+                    and self._cats_cache[1] == active_only
+                    and (now_m2 - self._cats_cache[0]) <= self._cache_ttl
+                ):
+                    return self._cats_cache[2][:limit]
                 rows = (await session.execute(stmt)).mappings().all()
-                return tuple(_row_to_grievance_category(row) for row in rows)
+                parsed = tuple(_row_to_grievance_category(row) for row in rows)
+                if limit <= 500 and offset == 0:
+                    self._cats_cache = (time.monotonic(), active_only, parsed)
+                    return parsed[:limit]
+                return parsed
         except ServiceUnavailableError:
             raise
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
@@ -218,6 +262,22 @@ class PostgreSQLMasterDataRepository:
             if subcategory_code and subcategory_code.strip()
             else None
         )
+        if active_only and self._cache_ttl > 0:
+            rows = await self.list_grievance_categories(active_only=True, limit=500, offset=0)
+            if norm_sub is not None:
+                return next(
+                    (
+                        item
+                        for item in rows
+                        if item.category_code == norm_cat and item.subcategory_code == norm_sub
+                    ),
+                    None,
+                )
+            matching = [item for item in rows if item.category_code == norm_cat]
+            for item in matching:
+                if item.subcategory_code is None:
+                    return item
+            return matching[0] if len(matching) == 1 else None
         rows = await self.list_by_category_code(norm_cat, active_only=active_only)
         if norm_sub is not None:
             for item in rows:
@@ -241,6 +301,18 @@ class PostgreSQLMasterDataRepository:
         """List departments filtered optionally by jurisdiction and taluka."""
         if limit < 1 or offset < 0:
             raise ValidationAppError("Pagination bounds must satisfy limit >= 1 and offset >= 0.")
+        has_filters = bool((jurisdiction and jurisdiction.strip()) or (taluka and taluka.strip()))
+        now_m = time.monotonic()
+        if (
+            not has_filters
+            and limit <= 500
+            and self._cache_ttl > 0
+            and self._depts_cache is not None
+            and self._depts_cache[1] == active_only
+            and (now_m - self._depts_cache[0]) <= self._cache_ttl
+        ):
+            return self._depts_cache[2][offset : offset + limit]
+
         stmt = select(departments_table)
         if active_only:
             stmt = stmt.where(departments_table.c.is_active.is_(True))
@@ -253,11 +325,25 @@ class PostgreSQLMasterDataRepository:
                 (departments_table.c.taluka.is_(None))
                 | (func.lower(departments_table.c.taluka) == taluka.strip().lower())
             )
-        stmt = stmt.order_by(asc(departments_table.c.department_code)).limit(limit).offset(offset)
+        stmt = stmt.order_by(asc(departments_table.c.department_code))
+        if has_filters or limit > 500 or offset > 0:
+            stmt = stmt.limit(limit).offset(offset)
         try:
-            async with self._db.session_scope() as (session, _):
+            async with self._cache_lock, self._db.session_scope() as (session, _):
+                if not has_filters and limit <= 500 and offset == 0 and self._cache_ttl > 0:
+                    now_m2 = time.monotonic()
+                    if (
+                        self._depts_cache is not None
+                        and self._depts_cache[1] == active_only
+                        and (now_m2 - self._depts_cache[0]) <= self._cache_ttl
+                    ):
+                        return self._depts_cache[2][:limit]
                 rows = (await session.execute(stmt)).mappings().all()
-                return tuple(_row_to_department(row) for row in rows)
+                parsed = tuple(_row_to_department(row) for row in rows)
+                if not has_filters and limit <= 500 and offset == 0:
+                    self._depts_cache = (time.monotonic(), active_only, parsed)
+                    return parsed[:limit]
+                return parsed
         except ServiceUnavailableError:
             raise
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
@@ -304,6 +390,9 @@ class PostgreSQLMasterDataRepository:
         active_only: bool = True,
     ) -> tuple[tuple[CategoryDepartmentMappingRecord, DepartmentRecord], ...]:
         """List deterministic (mapping, department) pairs sorted by primary/priority/code."""
+        if active_only and self._cache_ttl > 0:
+            all_pairs = await self.list_all_category_mappings(active_only=True)
+            return tuple(pair for pair in all_pairs if pair[0].category_id == category_id)
         m = category_department_mappings_table
         d = departments_table
         c = grievance_categories_table
@@ -338,6 +427,73 @@ class PostgreSQLMasterDataRepository:
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             _repo_logger.error(
                 "Failed loading category-department mappings",
+                extra={"context": {"error_type": type(exc).__name__}},
+            )
+            raise ServiceUnavailableError(
+                "Database service is temporarily unavailable.",
+                code="database_unavailable",
+            ) from exc
+
+    async def list_all_category_mappings(
+        self,
+        *,
+        active_only: bool = True,
+    ) -> tuple[tuple[CategoryDepartmentMappingRecord, DepartmentRecord], ...]:
+        """Batch-load all (mapping, department) pairs in one cached query."""
+        now_m = time.monotonic()
+        if (
+            self._cache_ttl > 0
+            and self._maps_cache is not None
+            and self._maps_cache[1] == active_only
+            and (now_m - self._maps_cache[0]) <= self._cache_ttl
+        ):
+            return self._maps_cache[2]
+
+        m = category_department_mappings_table
+        d = departments_table
+        c = grievance_categories_table
+        stmt = (
+            select(
+                d,
+                m.c.id.label("mapping_id"),
+                m.c.category_id.label("category_id"),
+                m.c.department_id.label("department_id"),
+                c.c.category_code.label("cat_code"),
+                c.c.subcategory_code.label("sub_code"),
+                m.c.default_assignee.label("default_assignee"),
+                m.c.priority.label("priority"),
+                m.c.is_primary.label("map_is_primary"),
+                m.c.is_active.label("map_is_active"),
+                m.c.source_version.label("map_source_version"),
+                m.c.created_at.label("map_created_at"),
+                m.c.updated_at.label("map_updated_at"),
+            )
+            .select_from(m.join(d, m.c.department_id == d.c.id).join(c, m.c.category_id == c.c.id))
+        )
+        if active_only:
+            stmt = stmt.where(and_(m.c.is_active.is_(True), d.c.is_active.is_(True)))
+        stmt = stmt.order_by(
+            asc(m.c.category_id), desc(m.c.is_primary), asc(m.c.priority), asc(d.c.department_code)
+        )
+        try:
+            async with self._cache_lock, self._db.session_scope() as (session, _):
+                now_m2 = time.monotonic()
+                if (
+                    self._cache_ttl > 0
+                    and self._maps_cache is not None
+                    and self._maps_cache[1] == active_only
+                    and (now_m2 - self._maps_cache[0]) <= self._cache_ttl
+                ):
+                    return self._maps_cache[2]
+                rows = (await session.execute(stmt)).mappings().all()
+                parsed = tuple(_row_to_mapping_pair(row) for row in rows)
+                self._maps_cache = (time.monotonic(), active_only, parsed)
+                return parsed
+        except ServiceUnavailableError:
+            raise
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            _repo_logger.error(
+                "Failed batch-loading category-department mappings",
                 extra={"context": {"error_type": type(exc).__name__}},
             )
             raise ServiceUnavailableError(
@@ -696,6 +852,7 @@ class PostgreSQLMasterDataRepository:
                             )
                             map_updated += 1
 
+                self.invalidate_cache()
                 return MasterDataApplyResult(
                     departments_created=dept_created,
                     departments_updated=dept_updated,

@@ -9,7 +9,7 @@ from typing import Protocol
 from uuid import UUID
 
 from app.models.complaint import ComplaintRecord
-from app.models.historical import HistoricalCaseRecord, IncidentRecord
+from app.models.historical import HistoricalCaseRecord, IncidentRecord, ResolutionStatus
 from app.models.prediction import (
     PredictiveModelRunRecord,
     ProactiveRecommendationRecord,
@@ -18,6 +18,23 @@ from app.models.prediction import (
     RiskLevel,
     SLAPredictionRecord,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalWorkloadSummary:
+    """Lightweight projection of historical_cases excluding heavy narrative/JSONB columns."""
+
+    historical_case_id: str
+    category_code: str
+    subcategory_code: str | None
+    locality: str | None
+    jurisdiction: str
+    taluka: str | None
+    department_code: str | None
+    reported_at: datetime
+    resolved_at: datetime | None
+    resolution_status: ResolutionStatus
+    is_synthetic: bool
 
 
 @dataclass(frozen=True, slots=True)

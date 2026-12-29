@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, desc, select, update
+from sqlalchemy import and_, desc, func, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -30,9 +31,9 @@ from app.infrastructure.postgres_historical_repository import (
     _row_to_incident,
 )
 from app.infrastructure.postgres_repositories import _row_to_complaint
-from app.interfaces.prediction import ComplaintPolicyContext
+from app.interfaces.prediction import ComplaintPolicyContext, HistoricalWorkloadSummary
 from app.models.complaint import ComplaintRecord
-from app.models.historical import HistoricalCaseRecord, IncidentRecord
+from app.models.historical import HistoricalCaseRecord, IncidentRecord, ResolutionStatus
 from app.models.prediction import (
     ModelDatasetOrigin,
     PredictionStatus,
@@ -163,6 +164,9 @@ class PostgreSQLPredictionRepository:
 
     def __init__(self, db_manager: DatabaseManager) -> None:
         self._db = db_manager
+        self._hist_cache_lock = asyncio.Lock()
+        self._hist_cache_key: tuple[int, int, datetime | None] | None = None
+        self._hist_cache_items: tuple[HistoricalWorkloadSummary, ...] = ()
 
     async def save_model_run(
         self,
@@ -532,6 +536,29 @@ class PostgreSQLPredictionRepository:
                 code="database_unavailable",
             ) from exc
 
+    async def count_pending_recommendations(
+        self,
+        *,
+        department_code: str | None = None,
+    ) -> int:
+        stmt = select(func.count(proactive_recommendations_table.c.recommendation_id)).where(
+            proactive_recommendations_table.c.status == RecommendationStatus.PENDING_REVIEW.value
+        )
+        if department_code is not None:
+            stmt = stmt.where(
+                proactive_recommendations_table.c.department_code
+                == department_code.strip().lower()
+            )
+        try:
+            async with self._db.session_scope() as (session, _):
+                val = (await session.execute(stmt)).scalar_one()
+                return int(val or 0)
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise ServiceUnavailableError(
+                "Failed counting pending recommendations.",
+                code="database_unavailable",
+            ) from exc
+
     async def list_all_historical_cases(
         self, *, limit: int = 5000
     ) -> Sequence[HistoricalCaseRecord]:
@@ -549,6 +576,121 @@ class PostgreSQLPredictionRepository:
                 "Failed querying historical cases for prediction analytics.",
                 code="database_unavailable",
             ) from exc
+
+    async def list_historical_summaries(
+        self, *, limit: int = 5000
+    ) -> Sequence[HistoricalWorkloadSummary]:
+        """Fetch only lightweight scalar columns for historical workload with fingerprint cache."""
+        fp_stmt = select(
+            func.count(historical_cases_table.c.id),
+            func.max(historical_cases_table.c.updated_at),
+        )
+        data_stmt = (
+            select(
+                historical_cases_table.c.historical_case_id,
+                historical_cases_table.c.category_code,
+                historical_cases_table.c.subcategory_code,
+                historical_cases_table.c.locality,
+                historical_cases_table.c.jurisdiction,
+                historical_cases_table.c.taluka,
+                historical_cases_table.c.department_code,
+                historical_cases_table.c.reported_at,
+                historical_cases_table.c.resolved_at,
+                historical_cases_table.c.resolution_status,
+                historical_cases_table.c.is_synthetic,
+            )
+            .order_by(desc(historical_cases_table.c.reported_at))
+            .limit(limit)
+        )
+        try:
+            async with self._hist_cache_lock, self._db.session_scope() as (session, _):
+                cnt, max_upd = (await session.execute(fp_stmt)).one()
+                norm_upd = _to_utc(max_upd) if max_upd is not None else None
+                key = (limit, int(cnt or 0), norm_upd)
+                if self._hist_cache_key == key:
+                    return self._hist_cache_items
+                rows = (await session.execute(data_stmt)).mappings().all()
+                items = tuple(
+                    HistoricalWorkloadSummary(
+                        historical_case_id=str(r["historical_case_id"]),
+                        category_code=str(r["category_code"]),
+                        subcategory_code=(
+                            str(r["subcategory_code"])
+                            if r["subcategory_code"] is not None
+                            else None
+                        ),
+                        locality=str(r["locality"]) if r["locality"] is not None else None,
+                        jurisdiction=str(r["jurisdiction"]),
+                        taluka=str(r["taluka"]) if r["taluka"] is not None else None,
+                        department_code=(
+                            str(r["department_code"])
+                            if r["department_code"] is not None
+                            else None
+                        ),
+                        reported_at=_to_utc(r["reported_at"]),
+                        resolved_at=(
+                            _to_utc(r["resolved_at"]) if r["resolved_at"] is not None else None
+                        ),
+                        resolution_status=ResolutionStatus(str(r["resolution_status"])),
+                        is_synthetic=bool(r["is_synthetic"]),
+                    )
+                    for r in rows
+                )
+                self._hist_cache_key = key
+                self._hist_cache_items = items
+                return items
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise ServiceUnavailableError(
+                "Failed querying historical summaries for prediction analytics.",
+                code="database_unavailable",
+            ) from exc
+
+    async def list_complaint_policy_contexts(
+        self,
+        complaint_ids: Sequence[str],
+    ) -> dict[str, ComplaintPolicyContext]:
+        """Batch-fetch policy context for multiple complaints in a single SQL query."""
+        cleaned = [cid for cid in dict.fromkeys(complaint_ids) if cid]
+        if not cleaned:
+            return {}
+        stmt = (
+            select(policy_decisions_table)
+            .where(policy_decisions_table.c.complaint_id.in_(cleaned))
+            .order_by(
+                desc(policy_decisions_table.c.created_at),
+                desc(policy_decisions_table.c.decision_id),
+            )
+        )
+        try:
+            async with self._db.session_scope() as (session, _):
+                rows = (await session.execute(stmt)).mappings().all()
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise ServiceUnavailableError(
+                "Failed batch-loading policy contexts for SLA prediction.",
+                code="database_unavailable",
+            ) from exc
+
+        grouped: dict[str, list[RowMapping]] = {}
+        for r in rows:
+            grouped.setdefault(str(r["complaint_id"]), []).append(r)
+
+        out: dict[str, ComplaintPolicyContext] = {}
+        for cid, dec_rows in grouped.items():
+            latest = dec_rows[0]
+            raw_sel: Any = dec_rows[-1]["selected_department"]
+            dept_code: str | None = None
+            if isinstance(raw_sel, dict) and raw_sel.get("department_code"):
+                dept_code = str(raw_sel["department_code"])
+            sla_raw = latest["sla_days"]
+            out[cid] = ComplaintPolicyContext(
+                sla_days=int(sla_raw) if sla_raw is not None else None,
+                department_code=dept_code,
+                jurisdiction=str(latest["jurisdiction"]) if latest["jurisdiction"] else None,
+                taluka=str(latest["taluka"]) if latest["taluka"] else None,
+                sensitive=bool(latest["sensitive"]),
+                requires_human_review=bool(latest["requires_human_review"]),
+            )
+        return out
 
     async def list_all_incidents(self, *, limit: int = 1000) -> Sequence[IncidentRecord]:
         stmt = (

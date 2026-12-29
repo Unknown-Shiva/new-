@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
 import { Progress } from "@/components/Progress";
@@ -38,6 +39,11 @@ export default function CitizenComplaintDetailPage() {
   const [clarificationText, setClarificationText] = useState("");
   const [disputeReason, setDisputeReason] = useState("");
   const [disputing, setDisputing] = useState(false);
+  const [fbRating, setFbRating] = useState(5);
+  const [fbComment, setFbComment] = useState("");
+  const [fbSubmitted, setFbSubmitted] = useState<{ rating: number; comment: string | null } | null>(
+    null,
+  );
 
   const loadDetail = useCallback(async () => {
     if (!session?.accessToken || !complaintId) return;
@@ -48,6 +54,16 @@ export default function CitizenComplaintDetailPage() {
       });
       setDetail(res);
       setError(null);
+      if (res.status === "resolved" || res.status === "closed") {
+        apiFetch<{ rating: number; comment: string | null } | null>(
+          `/citizen/complaints/${complaintId}/feedback`,
+          { token: session.accessToken },
+        )
+          .then((fb) => {
+            if (fb) setFbSubmitted(fb);
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "We could not load this complaint. Please try again.");
     }
@@ -276,6 +292,77 @@ export default function CitizenComplaintDetailPage() {
                 </ol>
               )}
 
+              {(detail.status === "resolved" || detail.status === "closed") && (
+                <div className="mt-10 rounded-[4px] border border-brand-200 bg-brand-50/40 p-6">
+                  <h3 className="text-[20px] font-bold">Rate your resolution experience</h3>
+                  <p className="mt-1 text-[15px] text-iron">
+                    Optional feedback after closure. To reopen an unresolved issue, use &ldquo;No,
+                    it is not fixed&rdquo; below.
+                  </p>
+                  {fbSubmitted ? (
+                    <p className="mt-3 text-[16px] font-semibold text-brand-700">
+                      Thank you! You rated this {fbSubmitted.rating}/5
+                      {fbSubmitted.comment ? ` — "${fbSubmitted.comment}"` : "."}
+                    </p>
+                  ) : (
+                    <form
+                      className="mt-4 space-y-4"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!session?.accessToken || submitting) return;
+                        void (async () => {
+                          setSubmitting(true);
+                          setError(null);
+                          try {
+                            const saved = await apiFetch<{ rating: number; comment: string | null }>(
+                              `/citizen/complaints/${complaintId}/feedback`,
+                              {
+                                method: "POST",
+                                token: session.accessToken,
+                                body: { rating: fbRating, comment: fbComment.trim() || null },
+                              },
+                            );
+                            setFbSubmitted(saved);
+                            setNotice("Thank you for your feedback!");
+                          } catch (err) {
+                            setError(
+                              err instanceof ApiError ? err.message : "Could not save feedback.",
+                            );
+                          } finally {
+                            setSubmitting(false);
+                          }
+                        })();
+                      }}
+                    >
+                      <div className="flex flex-wrap gap-2">
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() => setFbRating(n)}
+                            className={`rounded px-3.5 py-2 text-[15px] font-semibold ${
+                              fbRating === n ? "bg-brand text-white" : "bg-white text-ink border border-brand-200"
+                            }`}
+                          >
+                            {n} ★
+                          </button>
+                        ))}
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={fbComment}
+                        onChange={(e) => setFbComment(e.target.value)}
+                        placeholder="Optional feedback comment…"
+                        className="input text-[16px]"
+                      />
+                      <button type="submit" disabled={submitting} className="btn btn-primary">
+                        {submitting ? "Submitting…" : "Submit feedback"}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
               {detail.status === "resolved" && (
                 <div className="mt-10 border-t border-brand-200 pt-6">
                   <h3 className="text-[20px] font-bold">Has the problem come back?</h3>
@@ -302,6 +389,19 @@ export default function CitizenComplaintDetailPage() {
                   [
                     ["Place", detail.location],
                     ["Urgency", humanize(detail.urgency)],
+                    [
+                      "Department",
+                      detail.assigned_department_name ||
+                        (detail.assigned_department_code
+                          ? detail.assigned_department_code.toUpperCase()
+                          : "Awaiting assignment"),
+                    ],
+                    [
+                      "Expected SLA",
+                      detail.sla_due_at
+                        ? `${formatDate(detail.sla_due_at)} (${detail.sla_hours ?? 168}h target)`
+                        : "Calculated on assignment",
+                    ],
                     ["Sent from", CHANNEL_LABEL[detail.originating_channel]],
                     ["Language", LANGUAGE_LABEL[detail.language]],
                   ] as const
@@ -312,6 +412,14 @@ export default function CitizenComplaintDetailPage() {
                   </div>
                 ))}
               </dl>
+              <div className="mt-6 border-t border-brand-200 pt-5">
+                <Link
+                  href={`/track/${complaintId}/trace`}
+                  className="text-link inline-flex items-center text-[16px] font-semibold"
+                >
+                  View public AI &amp; policy trace →
+                </Link>
+              </div>
             </section>
           </div>
         </>

@@ -10,11 +10,12 @@ from fastapi import Depends, Header, Request
 from app.ai.providers.base import AIModelProvider
 from app.ai.services.ai_triage_service import AITriageService
 from app.api.container import ServiceContainer
+from app.channels.intake_service import UnifiedChannelIntakeService
 from app.channels.telegram.adapter import TelegramBotAdapter
 from app.channels.telegram.conversation import ConversationStore
 from app.channels.telegram.handlers import TelegramUpdateHandler
 from app.core.config import Settings
-from app.core.errors import AuthenticationError, ServiceUnavailableError
+from app.core.errors import AuthenticationError, AuthorizationError, ServiceUnavailableError
 from app.core.security import ActorContext, ensure_actor_authorized
 from app.embeddings.providers.base import EmbeddingProvider
 from app.embeddings.services.embedding_service import EmbeddingService
@@ -27,6 +28,7 @@ from app.interfaces.auth import AuthVerifier
 from app.interfaces.clock import Clock
 from app.interfaces.complaint import CategoryRepository, ComplaintRepository
 from app.interfaces.database import DatabaseProbe
+from app.interfaces.hierarchy import HierarchyRepository
 from app.interfaces.historical import HistoricalRepository
 from app.interfaces.master_data import MasterDataRepository
 from app.interfaces.observability import ObservabilityTracer
@@ -39,13 +41,14 @@ from app.interfaces.phase8 import (
 )
 from app.interfaces.policy import PolicyRepository
 from app.interfaces.prediction import PredictionRepository
-from app.models.enums import Role
+from app.models.enums import CanonicalRole, Role
 from app.notifications.service import UnifiedNotificationService
 from app.ops.tracker import OperationalMetricsTracker
 from app.prediction.services.prioritization_service import PrioritizationService
 from app.prediction.services.recurrence_prediction_service import RecurrencePredictionService
 from app.prediction.services.sla_prediction_service import SLAPredictionService
 from app.realtime.broker import RealtimeEventBroker
+from app.services.authorization_service import HierarchicalAuthorizationService
 from app.services.complaint_service import ComplaintService
 from app.services.complaint_workflow_service import ComplaintWorkflowService
 from app.services.health_service import HealthService
@@ -132,6 +135,20 @@ def get_master_data_repository(
 ) -> MasterDataRepository:
     """Provide active MasterDataRepository."""
     return container.master_data_repository
+
+
+def get_hierarchy_repository(
+    container: Annotated[ServiceContainer, Depends(get_container)],
+) -> HierarchyRepository:
+    """Provide active HierarchyRepository."""
+    return container.hierarchy_repository
+
+
+def get_authorization_service(
+    container: Annotated[ServiceContainer, Depends(get_container)],
+) -> HierarchicalAuthorizationService:
+    """Provide active HierarchicalAuthorizationService."""
+    return container.authorization_service
 
 
 def get_policy_repository(
@@ -253,6 +270,20 @@ def get_conversation_store(
     return container.conversation_store
 
 
+def get_web_conversation_store(
+    container: Annotated[ServiceContainer, Depends(get_container)],
+) -> ConversationStore:
+    """Provide active web chat ConversationStore."""
+    return container.web_conversation_store or container.conversation_store
+
+
+def get_intake_service(
+    container: Annotated[ServiceContainer, Depends(get_container)],
+) -> UnifiedChannelIntakeService:
+    """Provide shared UnifiedChannelIntakeService."""
+    return container.intake_service
+
+
 def get_telegram_handler(
     container: Annotated[ServiceContainer, Depends(get_container)],
 ) -> TelegramUpdateHandler:
@@ -370,3 +401,20 @@ def require_roles(*allowed_roles: Role) -> Callable[..., ActorContext]:
         return ensure_actor_authorized(actor, allowed_set)
 
     return _enforce_role
+
+
+def require_canonical_roles(*allowed_roles: CanonicalRole) -> Callable[..., ActorContext]:
+    """Build a FastAPI dependency matching legacy or canonical JWTs against CanonicalRole."""
+    allowed_set = frozenset(allowed_roles)
+
+    def _enforce_canonical_role(
+        actor: Annotated[ActorContext | None, Depends(get_optional_actor)],
+    ) -> ActorContext:
+        if actor is None:
+            raise AuthenticationError()
+        canonical = actor.canonical_role
+        if canonical is None or canonical not in allowed_set:
+            raise AuthorizationError()
+        return actor
+
+    return _enforce_canonical_role

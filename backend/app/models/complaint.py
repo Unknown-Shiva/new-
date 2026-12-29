@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models.enums import Channel, ComplaintStatus, Language, UrgencyLevel
+from app.models.enums import (
+    Channel,
+    ComplaintStatus,
+    Language,
+    SentimentLabel,
+    UrgencyLevel,
+)
 from app.models.ids import is_valid_complaint_id
 
 _CATEGORY_CODE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
@@ -127,6 +134,8 @@ class ComplaintRecord(BaseModel):
     assigned_department_code: str | None = None
     assigned_officer_id: str | None = None
     assigned_at: datetime | None = None
+    administrative_unit_id: UUID | None = None
+    assigned_office_id: UUID | None = None
     resolution_summary: str | None = None
     resolution_proposed_by: str | None = None
     resolution_proposed_at: datetime | None = None
@@ -134,6 +143,10 @@ class ComplaintRecord(BaseModel):
     dispute_count: int = Field(default=0, ge=0)
     last_disputed_at: datetime | None = None
     last_dispute_reason: str | None = None
+    sentiment_label: SentimentLabel | None = None
+    sentiment_confidence: float | None = None
+    sentiment_provider: str | None = None
+    sentiment_analyzed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

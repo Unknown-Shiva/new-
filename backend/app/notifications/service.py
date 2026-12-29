@@ -99,6 +99,7 @@ class UnifiedNotificationService:
         idempotency_prefix: str | None = None,
         target_channels: Sequence[NotificationChannel] | None = None,
         force_sensitive_redaction: bool = False,
+        known_sensitive: bool | None = None,
         request_id: str | None = None,
     ) -> tuple[NotificationRecord, ...]:
         """Render, check preferences/sensitivity, dispatch with retry, audit, and stream."""
@@ -110,9 +111,17 @@ class UnifiedNotificationService:
             user_ref=recipient_user_ref,
         )
         effective_lang = prefs.preferred_language if prefs is not None else language
-        is_sensitive = force_sensitive_redaction or await self.is_complaint_sensitive(
-            complaint_id=complaint_id,
-            category_code=category_code,
+        is_sensitive = (
+            True
+            if force_sensitive_redaction
+            else (
+                known_sensitive
+                if known_sensitive is not None
+                else await self.is_complaint_sensitive(
+                    complaint_id=complaint_id,
+                    category_code=category_code,
+                )
+            )
         )
 
         rendered = render_notification_template(

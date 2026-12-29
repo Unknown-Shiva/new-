@@ -175,6 +175,18 @@ class Settings(BaseSettings):
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str | None = Field(default=None, max_length=255)
 
+    # Speech-to-Text (Voice intake)
+    stt_provider: Literal["mock", "openai", "disabled"] = "mock"
+    stt_api_key: SecretStr | None = None
+    stt_base_url: str = Field(default="https://api.openai.com/v1", max_length=255)
+    stt_model: str = Field(default="whisper-1", min_length=1, max_length=64)
+    stt_max_file_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=25 * 1024 * 1024)
+    stt_max_duration_seconds: int = Field(default=180, ge=5, le=600)
+
+    # Sentiment & Priority Signals
+    sentiment_enabled: bool = True
+    sentiment_provider: str = "heuristic_multilingual"
+
     # Phase 9: Hardening — proxy trust, citizen verification, webhook caps & model checksum pin.
     trust_proxy_headers: bool = False
     trusted_proxy_ips: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
@@ -233,6 +245,7 @@ class Settings(BaseSettings):
         "whatsapp_app_secret",
         "langfuse_public_key",
         "langfuse_secret_key",
+        "stt_api_key",
         mode="before",
     )
     @classmethod

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from app.ai.sentiment import SentimentAnalyzer
 from app.core.config import Settings
 from app.core.errors import AuthorizationError, ConflictError, NotFoundError, ValidationAppError
 from app.core.logging import APP_LOGGER_NAME
@@ -16,6 +17,7 @@ from app.infrastructure.complaint_repository import InMemoryCategoryRepository
 from app.interfaces.audit import AuditSink
 from app.interfaces.clock import Clock
 from app.interfaces.complaint import CategoryRepository, ComplaintRepository
+from app.interfaces.hierarchy import HierarchyRepository
 from app.interfaces.master_data import MasterDataRepository
 from app.models.audit import AuditEntry
 from app.models.category_labels import category_labels
@@ -36,6 +38,7 @@ from app.models.observability import TelemetryEventRecord
 from app.policy.models import AI_TRIAGE_POLICY_COMPONENT_ID, PolicyEvaluationInput
 from app.schemas.complaint import ComplaintCreateRequest
 from app.services.policy_service import PolicyService
+from app.services.routing_service import JurisdictionRoutingService, OfficeResolutionResult
 
 if TYPE_CHECKING:
     from app.notifications.service import UnifiedNotificationService
@@ -70,6 +73,8 @@ class ComplaintService:
         category_repository: CategoryRepository | None = None,
         transaction_manager: TransactionManager | None = None,
         master_data_repository: MasterDataRepository | None = None,
+        hierarchy_repository: HierarchyRepository | None = None,
+        routing_service: JurisdictionRoutingService | None = None,
         policy_service: PolicyService | None = None,
         notification_service: UnifiedNotificationService | None = None,
         realtime_broker: RealtimeEventBroker | None = None,
@@ -91,6 +96,8 @@ class ComplaintService:
             transaction_manager if transaction_manager is not None else NoOpTransactionManager()
         )
         self._master_repo = master_data_repository
+        self._hierarchy_repo = hierarchy_repository
+        self._routing_service = routing_service
         self._policy_service = policy_service
         self._notification_service = notification_service
         self._realtime_broker = realtime_broker
@@ -349,10 +356,35 @@ class ComplaintService:
             category_code=category.code,
         )
 
+        policy_jurisdiction: str | None = None
+        policy_taluka: str | None = None
+        admin_unit_id = payload.administrative_unit_id
+        if admin_unit_id is not None:
+            if self._routing_service is not None:
+                await self._routing_service.validate_active_unit(admin_unit_id)
+                policy_jurisdiction, policy_taluka = (
+                    await self._routing_service.extract_policy_geography(admin_unit_id)
+                )
+            elif self._hierarchy_repo is not None:
+                unit = await self._hierarchy_repo.get_unit_by_id(admin_unit_id)
+                if unit is None or not unit.is_active:
+                    raise ValidationAppError(
+                        f"Administrative unit '{admin_unit_id}' does not exist or is inactive.",
+                        code="invalid_administrative_unit",
+                    )
+            else:
+                raise ValidationAppError(
+                    "Administrative hierarchy validation is not configured.",
+                    code="hierarchy_not_configured",
+                )
+
         now = self._clock.now_utc()
         complaint_id = generate_complaint_id(issued_at=now)
         masked_ref = mask_identifier(channel_ref)
 
+        sentiment_res = SentimentAnalyzer(settings=self._settings, clock=self._clock).analyze(
+            description
+        )
         record = ComplaintRecord(
             complaint_id=complaint_id,
             originating_channel=payload.originating_channel,
@@ -367,6 +399,15 @@ class ComplaintService:
             status=ComplaintStatus.AWAITING_REVIEW,
             confirmed_by_submitter=True,
             idempotency_key=idem_key,
+            administrative_unit_id=admin_unit_id,
+            sentiment_label=sentiment_res.label if sentiment_res is not None else None,
+            sentiment_confidence=(
+                sentiment_res.confidence if sentiment_res is not None else None
+            ),
+            sentiment_provider=sentiment_res.provider if sentiment_res is not None else None,
+            sentiment_analyzed_at=(
+                sentiment_res.analyzed_at if sentiment_res is not None else None
+            ),
             created_at=now,
             updated_at=now,
         )
@@ -404,12 +445,15 @@ class ComplaintService:
                         },
                     )
                 )
+                office_result: OfficeResolutionResult | None = None
                 if self._policy_service is not None:
                     decision = await self._policy_service.evaluate(
                         PolicyEvaluationInput(
                             complaint_id=persisted.complaint_id,
                             category_code=persisted.category_code,
                             subcategory_code=category.subcategory_code,
+                            jurisdiction=policy_jurisdiction,
+                            taluka=policy_taluka,
                             classification_confidence=ai_confidence,
                             requested_by_actor_id=(
                                 f"{persisted.originating_channel.value}:{masked_ref}"
@@ -423,6 +467,27 @@ class ComplaintService:
                         policy_dept = decision.selected_department.department_code
                     policy_sensitive = decision.sensitive
                     policy_human_review = decision.requires_human_review
+                if (
+                    admin_unit_id is not None
+                    and self._routing_service is not None
+                    and not (policy_sensitive and policy_dept is None)
+                ):
+                    office_result = await self._routing_service.resolve_office(
+                        administrative_unit_id=admin_unit_id,
+                        department_code=policy_dept,
+                    )
+                resolved_office_id = (
+                    office_result.office_id if office_result is not None else None
+                )
+                if self._routing_service is not None and (
+                    policy_dept is not None or resolved_office_id is not None
+                ):
+                    persisted = await self._repository.set_initial_routing(
+                        complaint_id=persisted.complaint_id,
+                        department_code=policy_dept,
+                        assigned_office_id=resolved_office_id,
+                        updated_at=now,
+                    )
             if persisted.complaint_id == complaint_id and self._realtime_broker is not None:
                 broker = self._realtime_broker
                 comp_ref = persisted
@@ -475,6 +540,7 @@ class ComplaintService:
                     language=persisted.language,
                     status_label=persisted.status.value,
                     department_code=policy_dept,
+                    known_sensitive=policy_sensitive,
                     idempotency_prefix=f"reg:{persisted.complaint_id}",
                     request_id=request_id,
                 )

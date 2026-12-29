@@ -15,6 +15,7 @@ from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
 from telegram.ext import Application, ApplicationBuilder
 
+from app.ai.stt import SpeechToTextProvider, build_stt_provider, validate_audio_upload
 from app.channels.telegram.handlers import (
     IncomingTelegramEvent,
     IncomingTelegramEventType,
@@ -22,6 +23,7 @@ from app.channels.telegram.handlers import (
     TelegramUpdateHandler,
 )
 from app.channels.telegram.keyboards import KeyboardMarkupSpec
+from app.core.config import Settings
 from app.core.errors import ValidationAppError
 from app.core.logging import APP_LOGGER_NAME
 from app.core.security import mask_identifier
@@ -187,10 +189,16 @@ class TelegramBotAdapter:
         handler: TelegramUpdateHandler,
         bot_token: SecretStr | None = None,
         reply_sender: TelegramReplySender | None = None,
+        settings: Settings | None = None,
+        stt_provider: SpeechToTextProvider | None = None,
     ) -> None:
         self._handler = handler
         self._bot_token = bot_token
         self._reply_sender = reply_sender
+        self._settings = settings
+        self._stt_provider = stt_provider or (
+            build_stt_provider(settings) if settings is not None else None
+        )
 
     def require_bot_token(self) -> str:
         """Validate bot token availability without logging or echoing secrets."""
@@ -201,6 +209,66 @@ class TelegramBotAdapter:
                 code="telegram_token_missing",
             )
         return self._bot_token.get_secret_value().strip()
+
+    async def _maybe_transcribe_voice(
+        self,
+        update: Update,
+        event: IncomingTelegramEvent,
+    ) -> IncomingTelegramEvent:
+        if event.event_type != IncomingTelegramEventType.UNSUPPORTED:
+            return event
+        message = update.effective_message
+        if message is None or self._stt_provider is None:
+            return event
+        media = message.voice or message.audio
+        if media is None:
+            return event
+
+        audio_bytes = b""
+        mime_type = getattr(media, "mime_type", None) or "audio/ogg"
+        duration = getattr(media, "duration", None)
+        filename = getattr(media, "file_name", None) or "telegram_voice.ogg"
+
+        resolver = getattr(self._reply_sender, "_resolve_bot", None)
+        bot = resolver() if callable(resolver) else None
+        if bot is not None:
+            try:
+                tg_file = await bot.get_file(media.file_id)
+                downloaded = await tg_file.download_as_bytearray()
+                audio_bytes = bytes(downloaded)
+            except (TelegramError, OSError, ValueError) as exc:
+                _adapter_logger.warning(
+                    "Telegram voice download failed",
+                    extra={"context": {"error_type": type(exc).__name__}},
+                )
+                return event
+        elif self._settings is None or self._settings.stt_provider == "mock":
+            audio_bytes = b"MOCK_TG_VOICE"
+        else:
+            return event
+
+        max_bytes = self._settings.stt_max_file_bytes if self._settings else 10 * 1024 * 1024
+        max_dur = self._settings.stt_max_duration_seconds if self._settings else 180
+        safe_name, safe_mime = validate_audio_upload(
+            filename=filename,
+            content_type=mime_type,
+            payload=audio_bytes,
+            duration_seconds=float(duration) if duration is not None else None,
+            max_bytes=max_bytes,
+            max_duration_seconds=max_dur,
+        )
+        result = await self._stt_provider.transcribe(
+            audio_bytes=audio_bytes,
+            filename=safe_name,
+            content_type=safe_mime,
+            duration_seconds=float(duration) if duration is not None else None,
+        )
+        return IncomingTelegramEvent(
+            user_key=event.user_key,
+            chat_id=event.chat_id,
+            event_type=IncomingTelegramEventType.TEXT,
+            text=result.transcript,
+        )
 
     async def process_update(
         self,
@@ -213,6 +281,7 @@ class TelegramBotAdapter:
         event = normalize_ptb_update(update)
         if event is None:
             return ()
+        event = await self._maybe_transcribe_voice(update, event)
         actions = await self._handler.handle_event(event, request_id=request_id)
         if deliver_replies and self._reply_sender is not None:
             cb_id = update.callback_query.id if update.callback_query else None

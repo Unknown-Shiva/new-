@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from uuid import UUID
 
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError
 from app.interfaces.policy import PolicyRepository
@@ -229,6 +230,48 @@ class InMemoryComplaintRepository:
                     "assigned_officer_id": officer_id,
                     "assigned_at": ts,
                     "status": new_status,
+                    "updated_at": ts,
+                }
+            )
+            self._by_id[complaint_id] = updated
+            return updated
+
+    async def set_initial_routing(
+        self,
+        *,
+        complaint_id: str,
+        department_code: str | None,
+        assigned_office_id: UUID | None,
+        updated_at: datetime,
+    ) -> ComplaintRecord:
+        """Atomically persist initial department/office routing once while awaiting review."""
+        ts = updated_at.astimezone(UTC)
+        async with self._lock:
+            existing = self._by_id.get(complaint_id)
+            if existing is None:
+                raise NotFoundError(f"Complaint '{complaint_id}' was not found.")
+            if (
+                existing.status is ComplaintStatus.AWAITING_REVIEW
+                and existing.assigned_officer_id is None
+                and existing.assigned_department_code == department_code
+                and existing.assigned_office_id == assigned_office_id
+            ):
+                return existing
+            if (
+                existing.status is not ComplaintStatus.AWAITING_REVIEW
+                or existing.assigned_department_code is not None
+                or existing.assigned_office_id is not None
+                or existing.assigned_officer_id is not None
+            ):
+                raise ConflictError(
+                    "Initial routing has already been set or complaint is no longer eligible "
+                    "for initial routing.",
+                    code="initial_routing_conflict",
+                )
+            updated = existing.model_copy(
+                update={
+                    "assigned_department_code": department_code,
+                    "assigned_office_id": assigned_office_id,
                     "updated_at": ts,
                 }
             )

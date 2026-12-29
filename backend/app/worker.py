@@ -76,7 +76,7 @@ async def record_worker_error_heartbeat(container: ServiceContainer) -> None:
         )
 
 
-async def run_worker_loop(*, interval_seconds: float = 30.0) -> None:
+async def run_worker_loop(*, interval_seconds: float = 75.0) -> None:
     """Run supervised worker loop until SIGTERM/SIGINT graceful shutdown."""
     settings = get_settings()
     configure_logging(level=settings.log_level, log_format=settings.log_format)

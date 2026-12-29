@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings
 from app.core.errors import NotFoundError
+from app.database.engine import NoOpTransactionManager, TransactionManager
 from app.interfaces.clock import Clock
 from app.interfaces.historical import HistoricalRepository
 from app.interfaces.master_data import MasterDataRepository
@@ -89,12 +91,16 @@ class RecurrencePredictionService:
         clock: Clock,
         settings: Settings,
         master_repo: MasterDataRepository | None = None,
+        transaction_manager: TransactionManager | None = None,
     ) -> None:
         self._pred_repo = prediction_repo
         self._hist_repo = historical_repo
         self._master_repo = master_repo
         self._clock = clock
         self._settings = settings
+        self._tx = (
+            transaction_manager if transaction_manager is not None else NoOpTransactionManager()
+        )
 
     @staticmethod
     def _normalize_locality(raw: str | None) -> str | None:
@@ -104,6 +110,25 @@ class RecurrencePredictionService:
         if not cleaned or cleaned.lower() in {"campus", "unknown", "unspecified", "na", "n/a"}:
             return None
         return cleaned
+
+    async def _list_hist_summaries(self, *, limit: int = 5000) -> Sequence[Any]:
+        loader = getattr(self._pred_repo, "list_historical_summaries", None)
+        if loader is not None:
+            return cast(Sequence[Any], await loader(limit=limit))
+        return await self._pred_repo.list_all_historical_cases(limit=limit)
+
+    async def _batch_policy_contexts(
+        self, complaint_ids: Sequence[str]
+    ) -> dict[str, Any]:
+        batch_fn = getattr(self._pred_repo, "list_complaint_policy_contexts", None)
+        if batch_fn is not None:
+            return cast(dict[str, Any], await batch_fn(complaint_ids))
+        out: dict[str, Any] = {}
+        for cid in complaint_ids:
+            ctx = await self._pred_repo.get_complaint_policy_context(cid)
+            if ctx is not None:
+                out[cid] = ctx
+        return out
 
     async def analyze_trends(
         self,
@@ -118,37 +143,44 @@ class RecurrencePredictionService:
         recent_start = now - timedelta(days=win)
         prev_start = now - timedelta(days=win * 2)
 
-        complaints = await self._pred_repo.list_all_complaints(limit=2000)
-        hist_cases = await self._pred_repo.list_all_historical_cases(limit=5000)
-        if department_code is not None:
-            dept_norm = department_code.strip().lower()
-            hist_cases = tuple(
-                h
-                for h in hist_cases
-                if (
-                    h.department_code.strip().lower()
-                    if h.department_code
-                    else SYNTHETIC_CATEGORY_DEPARTMENT.get(h.category_code.lower(), "")
-                )
-                == dept_norm
-            )
-            scoped_complaints = []
-            for c in complaints:
-                c_dept = (
-                    c.assigned_department_code.strip().lower()
-                    if c.assigned_department_code
-                    else None
-                )
-                if c_dept is None:
-                    p_ctx = await self._pred_repo.get_complaint_policy_context(c.complaint_id)
-                    c_dept = (
-                        p_ctx.department_code.strip().lower()
-                        if p_ctx and p_ctx.department_code
-                        else SYNTHETIC_CATEGORY_DEPARTMENT.get(c.category_code.lower())
+        async with self._tx.read_session():
+            complaints = await self._pred_repo.list_all_complaints(limit=2000)
+            hist_cases = await self._list_hist_summaries(limit=5000)
+            if department_code is not None:
+                dept_norm = department_code.strip().lower()
+                hist_cases = tuple(
+                    h
+                    for h in hist_cases
+                    if (
+                        h.department_code.strip().lower()
+                        if h.department_code
+                        else SYNTHETIC_CATEGORY_DEPARTMENT.get(h.category_code.lower(), "")
                     )
-                if c_dept == dept_norm:
-                    scoped_complaints.append(c)
-            complaints = tuple(scoped_complaints)
+                    == dept_norm
+                )
+                need_ctx_ids = [
+                    c.complaint_id for c in complaints if not c.assigned_department_code
+                ]
+                policy_ctx_map = (
+                    await self._batch_policy_contexts(need_ctx_ids) if need_ctx_ids else {}
+                )
+                scoped_complaints = []
+                for c in complaints:
+                    c_dept = (
+                        c.assigned_department_code.strip().lower()
+                        if c.assigned_department_code
+                        else None
+                    )
+                    if c_dept is None:
+                        p_ctx = policy_ctx_map.get(c.complaint_id)
+                        c_dept = (
+                            p_ctx.department_code.strip().lower()
+                            if p_ctx and p_ctx.department_code
+                            else SYNTHETIC_CATEGORY_DEPARTMENT.get(c.category_code.lower())
+                        )
+                    if c_dept == dept_norm:
+                        scoped_complaints.append(c)
+                complaints = tuple(scoped_complaints)
 
         # Track (category_code, locality) and category aggregates cleanly.
         recent_loc: Counter[tuple[str, str]] = Counter()
@@ -291,16 +323,22 @@ class RecurrencePredictionService:
         win = window_days or self._settings.prediction_trend_window_days
         min_dept_samples = self._settings.prediction_min_department_samples
 
-        complaints = await self._pred_repo.list_all_complaints(limit=2000)
-        hist_cases = await self._pred_repo.list_all_historical_cases(limit=5000)
-        incidents = await self._pred_repo.list_all_incidents(limit=1000)
+        async with self._tx.read_session():
+            complaints = await self._pred_repo.list_all_complaints(limit=2000)
+            hist_cases = await self._list_hist_summaries(limit=5000)
+            incidents = await self._pred_repo.list_all_incidents(limit=1000)
+            policy_ctx_map = (
+                await self._batch_policy_contexts([c.complaint_id for c in complaints])
+                if complaints
+                else {}
+            )
 
-        dept_names: dict[str, str] = {}
-        if self._master_repo is not None:
-            for d in await self._master_repo.list_departments(
-                active_only=False, limit=500, offset=0
-            ):
-                dept_names[d.department_code] = d.department_name
+            dept_names: dict[str, str] = {}
+            if self._master_repo is not None:
+                for d in await self._master_repo.list_departments(
+                    active_only=False, limit=500, offset=0
+                ):
+                    dept_names[d.department_code] = d.department_name
 
         known_depts: set[str] = set(dept_names.keys())
         for h in hist_cases:
@@ -344,7 +382,7 @@ class RecurrencePredictionService:
 
         # Attribute active submitted complaints using policy selection or category fallback.
         for comp in complaints:
-            policy_ctx = await self._pred_repo.get_complaint_policy_context(comp.complaint_id)
+            policy_ctx = policy_ctx_map.get(comp.complaint_id)
             dcode = (
                 policy_ctx.department_code.strip().lower()
                 if policy_ctx and policy_ctx.department_code
@@ -467,12 +505,18 @@ class RecurrencePredictionService:
 
     async def evaluate_incident_risk(self, incident_id: UUID) -> IncidentRiskAssessment:
         """Compute recurrence/volume/SLA risk assessment for a grouped incident."""
-        incident = await self._hist_repo.get_incident(incident_id)
-        if incident is None:
-            raise NotFoundError(f"Incident '{incident_id}' was not found.")
+        async with self._tx.read_session():
+            incident = await self._hist_repo.get_incident(incident_id)
+            if incident is None:
+                raise NotFoundError(f"Incident '{incident_id}' was not found.")
 
-        now = self._clock.now_utc()
-        members = await self._hist_repo.list_incident_complaints(incident_id)
+            now = self._clock.now_utc()
+            members = await self._hist_repo.list_incident_complaints(incident_id)
+            policy_ctx_map = (
+                await self._batch_policy_contexts([c.complaint_id for _, c in members])
+                if members
+                else {}
+            )
         recent_24h = 0
         recent_7d = 0
         overdue_cnt = 0
@@ -495,7 +539,7 @@ class RecurrencePredictionService:
             }
             if is_open and (age_h / 24.0) > sla_days:
                 overdue_cnt += 1
-            policy_ctx = await self._pred_repo.get_complaint_policy_context(comp.complaint_id)
+            policy_ctx = policy_ctx_map.get(comp.complaint_id)
             if policy_ctx and policy_ctx.sensitive:
                 sensitive_flag = True
 

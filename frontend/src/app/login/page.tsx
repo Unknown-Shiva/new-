@@ -387,25 +387,33 @@ export default function LoginPage() {
             )}
           </div>
 
-          {/* Left out of production builds. The API also refuses it outside development. */}
-          {process.env.NODE_ENV === "development" && (
-            <section className="mt-10 rounded-[4px] bg-brand-100 p-5">
-              <h2 className="text-[17px] font-semibold">Developer sign-in, no password</h2>
-              <div className="mt-3 flex flex-wrap gap-3">
-                {DEV_ROLES.map(([role, label]) => (
-                  <button
-                    key={role}
-                    type="button"
-                    disabled={loading}
-                    onClick={() => void handleDevLogin(role)}
-                    className="btn btn-nav min-h-11 px-4"
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
+          <section className="mt-8 rounded-[4px] border border-brand-200 bg-brand-100 p-5">
+            <h2 className="text-[17px] font-semibold">Developer sign-in (no password)</h2>
+            <p className="mt-1 text-[14px] text-iron">
+              Local development shortcut. Backend refuses this outside development mode.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-3">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void handleDevLogin("supervisor")}
+                className="btn btn-primary min-h-11 px-4"
+              >
+                {loading ? "Signing in…" : "Instant Developer Login (Supervisor)"}
+              </button>
+              {DEV_ROLES.map(([role, label]) => (
+                <button
+                  key={role}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleDevLogin(role)}
+                  className="btn btn-nav min-h-11 px-4"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </section>
         </div>
       </div>
     </main>

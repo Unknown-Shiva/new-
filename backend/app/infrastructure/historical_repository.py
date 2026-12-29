@@ -449,3 +449,19 @@ class InMemoryHistoricalRepository:
             matched = [self._incidents[iid] for iid in inc_ids if iid in self._incidents]
         matched.sort(key=lambda item: item.last_reported_at, reverse=True)
         return tuple(matched)
+
+    async def list_incidents_for_complaints(
+        self, complaint_ids: Sequence[str]
+    ) -> dict[str, tuple[IncidentRecord, ...]]:
+        cleaned = [cid.strip().upper() for cid in complaint_ids if cid]
+        if not cleaned:
+            return {}
+        async with self._lock:
+            out: dict[str, list[IncidentRecord]] = {}
+            for (iid, cid) in self._incident_links:
+                if cid in cleaned and iid in self._incidents:
+                    out.setdefault(cid, []).append(self._incidents[iid])
+        return {
+            cid: tuple(sorted(items, key=lambda item: item.last_reported_at, reverse=True))
+            for cid, items in out.items()
+        }

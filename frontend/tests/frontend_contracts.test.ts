@@ -186,3 +186,46 @@ test("apiFetch marks a pre-serialised JSON body as JSON", async () => {
   assert.equal(new Headers(sent?.headers).get("Content-Type"), "application/json");
   assert.equal(sent?.body, '{"a":1}');
 });
+
+test("applyRealtimeEvent handles distinct cross-process event_ids without collision", () => {
+  let events: RealtimeEventPayload[] = [];
+  let seq = 0;
+
+  const evApi = applyRealtimeEvent(
+    events,
+    seq,
+    {
+      event_id: "re-1111aaaa-1",
+      sequence: 1,
+      event_type: "complaint.created",
+      timestamp: "2026-12-29T10:00:00Z",
+      complaint_id: "HF-2026-AAAA1111",
+      department_code: "d005",
+      incident_id: null,
+      payload: {},
+    },
+    25,
+  );
+  events = evApi.events;
+  seq = evApi.eventSeq;
+  assert.equal(seq, 1);
+
+  const evTg = applyRealtimeEvent(
+    events,
+    seq,
+    {
+      event_id: "re-2222bbbb-1",
+      sequence: 1,
+      event_type: "complaint.created",
+      timestamp: "2026-12-29T10:00:02Z",
+      complaint_id: "HF-2026-BBBB2222",
+      department_code: "d005",
+      incident_id: null,
+      payload: {},
+    },
+    25,
+  );
+  assert.equal(evTg.accepted, true);
+  assert.equal(evTg.eventSeq, 2);
+  assert.equal(evTg.events.length, 2);
+});

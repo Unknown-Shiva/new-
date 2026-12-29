@@ -11,7 +11,7 @@ from app.core.errors import ConflictError, NotFoundError
 from app.infrastructure.complaint_repository import InMemoryComplaintRepository
 from app.infrastructure.historical_repository import InMemoryHistoricalRepository
 from app.infrastructure.policy_repository import InMemoryPolicyRepository
-from app.interfaces.prediction import ComplaintPolicyContext
+from app.interfaces.prediction import ComplaintPolicyContext, HistoricalWorkloadSummary
 from app.models.complaint import ComplaintRecord
 from app.models.historical import HistoricalCaseRecord, IncidentRecord
 from app.models.prediction import (
@@ -213,6 +213,46 @@ class InMemoryPredictionRepository:
         self, *, limit: int = 5000
     ) -> Sequence[HistoricalCaseRecord]:
         return await self._historical_repo.list_historical_cases(limit=limit, offset=0)
+
+    async def list_historical_summaries(
+        self, *, limit: int = 5000
+    ) -> Sequence[HistoricalWorkloadSummary]:
+        cases = await self.list_all_historical_cases(limit=limit)
+        return tuple(
+            HistoricalWorkloadSummary(
+                historical_case_id=c.historical_case_id,
+                category_code=c.category_code,
+                subcategory_code=c.subcategory_code,
+                locality=c.locality,
+                jurisdiction=c.jurisdiction,
+                taluka=c.taluka,
+                department_code=c.department_code,
+                reported_at=c.reported_at,
+                resolved_at=c.resolved_at,
+                resolution_status=c.resolution_status,
+                is_synthetic=c.is_synthetic,
+            )
+            for c in cases
+        )
+
+    async def list_complaint_policy_contexts(
+        self,
+        complaint_ids: Sequence[str],
+    ) -> dict[str, ComplaintPolicyContext]:
+        out: dict[str, ComplaintPolicyContext] = {}
+        for cid in complaint_ids:
+            ctx = await self.get_complaint_policy_context(cid)
+            if ctx is not None:
+                out[cid] = ctx
+        return out
+
+    async def count_pending_recommendations(self, *, department_code: str | None = None) -> int:
+        rows = await self.list_recommendations(
+            status=RecommendationStatus.PENDING_REVIEW,
+            department_code=department_code,
+            limit=10_000,
+        )
+        return len(rows)
 
     async def list_all_incidents(self, *, limit: int = 1000) -> Sequence[IncidentRecord]:
         return await self._historical_repo.list_incidents(limit=limit, offset=0)

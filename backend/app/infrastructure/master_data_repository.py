@@ -178,6 +178,31 @@ class InMemoryMasterDataRepository:
             )
             return tuple(pairs)
 
+    async def list_all_category_mappings(
+        self,
+        *,
+        active_only: bool = True,
+    ) -> tuple[tuple[CategoryDepartmentMappingRecord, DepartmentRecord], ...]:
+        """Return all joined (mapping, department) rows sorted deterministically."""
+        async with self._lock:
+            pairs: list[tuple[CategoryDepartmentMappingRecord, DepartmentRecord]] = []
+            for (_cat_id, dept_id), mapping in self._mappings.items():
+                if active_only and not mapping.is_active:
+                    continue
+                dept = self._departments_by_id.get(dept_id)
+                if dept is None or (active_only and not dept.is_active):
+                    continue
+                pairs.append((mapping, dept))
+            pairs.sort(
+                key=lambda pair: (
+                    pair[0].category_id,
+                    not pair[0].is_primary,
+                    pair[0].priority,
+                    pair[1].department_code,
+                )
+            )
+            return tuple(pairs)
+
     async def apply_import_batch(
         self,
         *,

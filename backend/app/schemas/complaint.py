@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,6 +23,7 @@ class ComplaintCreateRequest(BaseModel):
     subcategory_code: str | None = Field(default=None, max_length=64)
     description: str = Field(min_length=1, max_length=5000)
     location: str = Field(min_length=1, max_length=500)
+    administrative_unit_id: UUID | None = None
     urgency: UrgencyLevel
     confirmed_by_submitter: bool
     idempotency_key: str | None = Field(default=None, max_length=128)
@@ -39,6 +41,8 @@ class ComplaintResponse(BaseModel):
     category_label: str
     description: str
     location: str
+    administrative_unit_id: UUID | None = None
+    assigned_office_id: UUID | None = None
     urgency: UrgencyLevel
     status: ComplaintStatus
     created_at: datetime
@@ -55,6 +59,8 @@ class ComplaintResponse(BaseModel):
             category_label=record.category_label,
             description=record.description,
             location=record.location,
+            administrative_unit_id=record.administrative_unit_id,
+            assigned_office_id=record.assigned_office_id,
             urgency=record.urgency,
             status=record.status,
             created_at=record.created_at,

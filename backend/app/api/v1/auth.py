@@ -15,6 +15,7 @@ from app.api.dependencies import (
     get_citizen_challenge_repository,
     get_clock,
     get_complaint_repository,
+    get_master_data_repository,
     get_notification_service,
 )
 from app.core.config import Settings
@@ -29,6 +30,7 @@ from app.core.security import (
 from app.interfaces.audit import AuditSink
 from app.interfaces.clock import Clock
 from app.interfaces.complaint import ComplaintRepository
+from app.interfaces.master_data import MasterDataRepository
 from app.interfaces.phase8 import CitizenChallengeRepository
 from app.models.audit import AuditEntry
 from app.models.complaint import ComplaintRecord
@@ -42,6 +44,7 @@ from app.schemas.phase8 import (
     CitizenChallengeResponse,
     CitizenTrackAuthRequest,
     DevLoginRequest,
+    PrototypeContextRequest,
     StaffLoginRequest,
 )
 
@@ -216,6 +219,77 @@ async def dev_login(
         role=Role.STUDENT,
         department_code=None,
         scopes=list(scopes),
+    )
+
+
+@router.post("/prototype-context", response_model=AuthTokenResponse)
+async def switch_prototype_context(
+    payload: PrototypeContextRequest,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    clock: Annotated[Clock, Depends(get_clock)],
+    master_data_repo: Annotated[MasterDataRepository, Depends(get_master_data_repository)],
+    audit_sink: Annotated[AuditSink, Depends(get_audit_sink)],
+) -> AuthTokenResponse:
+    """Switch prototype department or supervisor context without a login wall (dev only)."""
+    if settings.environment == Environment.PRODUCTION or not settings.auth_dev_login_enabled:
+        raise NotFoundError(
+            "Prototype context switcher is disabled outside development.",
+            code="prototype_context_disabled",
+        )
+    if payload.role not in {Role.OFFICER, Role.SUPERVISOR, Role.ADMIN}:
+        raise AuthenticationError(
+            "Prototype switcher supports officer, supervisor, or admin roles only.",
+            code="invalid_prototype_role",
+        )
+    signing_secret = _require_signing_secret(settings)
+    dept_code = payload.department_code.strip().lower() if payload.department_code else None
+    if dept_code:
+        dept = await master_data_repo.get_department(dept_code)
+        if dept is None or not dept.is_active:
+            raise NotFoundError(
+                f"Department '{dept_code}' not found in official master data.",
+                code="department_not_found",
+            )
+    if payload.role == Role.OFFICER and not dept_code:
+        raise AuthenticationError(
+            "Select a department for officer context, or use supervisor for all departments.",
+            code="department_required_for_officer",
+        )
+    _, _, _, base_scopes = _DEV_STAFF_DIRECTORY[payload.role.value]
+    actor_id = f"DEMO-{payload.role.value.upper()}-{(dept_code or 'ALL').upper()}"
+    now = clock.now_utc()
+    token = create_signed_token(
+        actor_id=actor_id,
+        role=payload.role,
+        signing_secret=signing_secret,
+        issuer=settings.auth_issuer,
+        ttl_seconds=settings.auth_token_ttl_seconds,
+        now=now,
+        department_code=dept_code,
+        scopes=base_scopes,
+    )
+    await audit_sink.record(
+        AuditEntry(
+            actor_type=ActorType.USER,
+            actor_id=actor_id,
+            action="prototype_context_switched",
+            reason=f"Prototype context switched to {payload.role.value} ({dept_code or 'all'}).",
+            request_id=request_id_var.get(),
+            metadata={
+                "role": payload.role.value,
+                "department_code": dept_code or "all",
+                "prototype_mode": True,
+            },
+            timestamp=now,
+        )
+    )
+    return AuthTokenResponse(
+        access_token=token,
+        expires_in=settings.auth_token_ttl_seconds,
+        actor_id=actor_id,
+        role=payload.role,
+        department_code=dept_code,
+        scopes=list(base_scopes),
     )
 
 

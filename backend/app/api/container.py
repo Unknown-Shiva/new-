@@ -41,6 +41,7 @@ from app.infrastructure.complaint_repository import (
     InMemoryCategoryRepository,
     InMemoryComplaintRepository,
 )
+from app.infrastructure.hierarchy_repository import InMemoryHierarchyRepository
 from app.infrastructure.historical_repository import InMemoryHistoricalRepository
 from app.infrastructure.master_data_repository import InMemoryMasterDataRepository
 from app.infrastructure.observability import LangfuseCompatibleTracer, NoOpObservabilityTracer
@@ -52,6 +53,7 @@ from app.infrastructure.phase8_repository import (
     InMemoryWorkerHeartbeatRepository,
 )
 from app.infrastructure.policy_repository import InMemoryPolicyRepository
+from app.infrastructure.postgres_hierarchy_repository import PostgresHierarchyRepository
 from app.infrastructure.postgres_historical_repository import PostgreSQLHistoricalRepository
 from app.infrastructure.postgres_master_data_repository import PostgreSQLMasterDataRepository
 from app.infrastructure.postgres_phase8_repository import (
@@ -79,6 +81,7 @@ from app.interfaces.auth import AuthVerifier
 from app.interfaces.clock import Clock
 from app.interfaces.complaint import CategoryRepository, ComplaintRepository
 from app.interfaces.database import DatabaseProbe
+from app.interfaces.hierarchy import HierarchyRepository
 from app.interfaces.historical import HistoricalRepository
 from app.interfaces.master_data import MasterDataRepository
 from app.interfaces.observability import ObservabilityTracer
@@ -108,11 +111,13 @@ from app.prediction.services.prioritization_service import PrioritizationService
 from app.prediction.services.recurrence_prediction_service import RecurrencePredictionService
 from app.prediction.services.sla_prediction_service import SLAPredictionService
 from app.realtime.broker import RealtimeEventBroker
+from app.services.authorization_service import HierarchicalAuthorizationService
 from app.services.complaint_service import ComplaintService, resolve_category_catalogue
 from app.services.complaint_workflow_service import ComplaintWorkflowService
 from app.services.master_data_service import MasterDataService
 from app.services.observability_service import ObservabilityService
 from app.services.policy_service import PolicyService
+from app.services.routing_service import JurisdictionRoutingService
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +141,7 @@ class ServiceContainer:
     citizen_challenge_repository: CitizenChallengeRepository
     worker_heartbeat_repository: WorkerHeartbeatRepository
     master_data_repository: MasterDataRepository
+    hierarchy_repository: HierarchyRepository
     policy_repository: PolicyRepository
     historical_repository: HistoricalRepository
     prediction_repository: PredictionRepository
@@ -143,6 +149,8 @@ class ServiceContainer:
     embedding_provider: EmbeddingProvider
     embedding_service: EmbeddingService
     master_data_service: MasterDataService
+    authorization_service: HierarchicalAuthorizationService
+    routing_service: JurisdictionRoutingService
     policy_service: PolicyService
     historical_import_service: HistoricalImportService
     historical_retrieval_service: HistoricalRetrievalService
@@ -166,6 +174,7 @@ class ServiceContainer:
     whatsapp_transport: WhatsAppCloudTransport | None
     whatsapp_handler: WhatsAppUpdateHandler
     whatsapp_adapter: WhatsAppCloudAdapter
+    web_conversation_store: ConversationStore | None = None
 
     async def aclose(self) -> None:
         """Release managed database connection pools on shutdown."""
@@ -207,9 +216,18 @@ def _build_telegram_notification_dispatcher(
 
     async def _dispatch(recipient_ref: str, body: str) -> str | None:
         nonlocal bot
+        cleaned_ref = recipient_ref.strip()
+        if not cleaned_ref or not cleaned_ref.lstrip("-").isdigit():
+            raise ValueError("Non-numeric synthetic Telegram recipient reference.")
         if bot is None:
             bot = Bot(token=token)
-        sent = await bot.send_message(chat_id=int(recipient_ref), text=body)
+        sent = await bot.send_message(
+            chat_id=int(cleaned_ref),
+            text=body,
+            read_timeout=5.0,
+            write_timeout=5.0,
+            connect_timeout=5.0,
+        )
         return str(sent.message_id)
 
     return _dispatch
@@ -233,11 +251,13 @@ def build_default_container(settings: Settings) -> ServiceContainer:
     citizen_challenge_repository: CitizenChallengeRepository
     worker_heartbeat_repository: WorkerHeartbeatRepository
     master_data_repository: MasterDataRepository
+    hierarchy_repository: HierarchyRepository
     policy_repository: PolicyRepository
     historical_repository: HistoricalRepository
     prediction_repository: PredictionRepository
     conversation_store: ConversationStore
     whatsapp_conversation_store: ConversationStore
+    web_conversation_store: ConversationStore
     telemetry_repository: TelemetryRepository
     schema_dimensions: int
 
@@ -254,6 +274,7 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         citizen_challenge_repository = PostgreSQLCitizenChallengeRepository(database_manager)
         worker_heartbeat_repository = PostgreSQLWorkerHeartbeatRepository(database_manager)
         master_data_repository = PostgreSQLMasterDataRepository(database_manager)
+        hierarchy_repository = PostgresHierarchyRepository(database_manager)
         policy_repository = PostgreSQLPolicyRepository(database_manager)
         historical_repository = PostgreSQLHistoricalRepository(
             database_manager,
@@ -270,6 +291,11 @@ def build_default_container(settings: Settings) -> ServiceContainer:
             database_manager,
             channel=Channel.WHATSAPP,
             ttl_seconds=settings.whatsapp_conversation_ttl_seconds,
+        )
+        web_conversation_store = PostgreSQLConversationStore(
+            database_manager,
+            channel=Channel.WEB,
+            ttl_seconds=settings.telegram_conversation_ttl_seconds,
         )
         schema_dimensions = PGVECTOR_EMBEDDING_DIMENSIONS
     else:
@@ -290,6 +316,7 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         citizen_challenge_repository = InMemoryCitizenChallengeRepository()
         worker_heartbeat_repository = InMemoryWorkerHeartbeatRepository()
         master_data_repository = InMemoryMasterDataRepository()
+        hierarchy_repository = InMemoryHierarchyRepository()
         historical_repository = InMemoryHistoricalRepository(
             complaint_repository=complaint_repository,
             schema_dimensions=settings.embedding_dimensions,
@@ -301,6 +328,7 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         )
         conversation_store = InMemoryConversationStore()
         whatsapp_conversation_store = InMemoryConversationStore()
+        web_conversation_store = InMemoryConversationStore()
         telemetry_repository = InMemoryTelemetryRepository()
         schema_dimensions = settings.embedding_dimensions
 
@@ -324,7 +352,10 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         else NoOpObservabilityTracer()
     )
     auth_verifier = build_auth_verifier(settings, clock=clock)
-    realtime_broker = RealtimeEventBroker(clock=clock)
+    realtime_broker = RealtimeEventBroker(
+        clock=clock,
+        db_manager=database_manager if backend == "postgres" else None,
+    )
     observability_service = ObservabilityService(
         telemetry_repo=telemetry_repository,
         settings=settings,
@@ -370,6 +401,15 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         clock=clock,
         settings=settings,
         transaction_manager=transaction_manager,
+    )
+    authorization_service = HierarchicalAuthorizationService(
+        hierarchy_repo=hierarchy_repository,
+        master_data_repo=master_data_repository,
+        clock=clock,
+    )
+    routing_service = JurisdictionRoutingService(
+        hierarchy_repo=hierarchy_repository,
+        master_data_repo=master_data_repository,
     )
     policy_service = PolicyService(
         master_repo=master_data_repository,
@@ -431,6 +471,7 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         clock=clock,
         settings=settings,
         master_repo=master_data_repository,
+        transaction_manager=transaction_manager,
     )
     prioritization_service = PrioritizationService(
         prediction_repo=prediction_repository,
@@ -462,6 +503,8 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         category_repository=category_repository,
         transaction_manager=transaction_manager,
         master_data_repository=master_data_repository,
+        hierarchy_repository=hierarchy_repository,
+        routing_service=routing_service,
         policy_service=policy_service,
         notification_service=notification_service,
         realtime_broker=realtime_broker,
@@ -511,6 +554,7 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         handler=telegram_handler,
         bot_token=settings.telegram_bot_token,
         reply_sender=telegram_reply_sender,
+        settings=settings,
     )
     whatsapp_handler = WhatsAppUpdateHandler(
         intake_service=intake_service,
@@ -542,6 +586,7 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         citizen_challenge_repository=citizen_challenge_repository,
         worker_heartbeat_repository=worker_heartbeat_repository,
         master_data_repository=master_data_repository,
+        hierarchy_repository=hierarchy_repository,
         policy_repository=policy_repository,
         historical_repository=historical_repository,
         prediction_repository=prediction_repository,
@@ -549,6 +594,8 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         embedding_provider=embedding_provider,
         embedding_service=embedding_service,
         master_data_service=master_data_service,
+        authorization_service=authorization_service,
+        routing_service=routing_service,
         policy_service=policy_service,
         historical_import_service=historical_import_service,
         historical_retrieval_service=historical_retrieval_service,
@@ -567,6 +614,7 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         intake_service=intake_service,
         conversation_store=conversation_store,
         whatsapp_conversation_store=whatsapp_conversation_store,
+        web_conversation_store=web_conversation_store,
         telegram_handler=telegram_handler,
         telegram_adapter=telegram_adapter,
         whatsapp_transport=whatsapp_transport,

@@ -1,0 +1,389 @@
+"""Centralized hierarchical authorization service (PR3 Stage 1 foundation).
+
+Enforces server-side RBAC, per-assignment jurisdiction-subtree isolation,
+office/department UUID-to-code scoping, and explicit legacy complaint access rules.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from uuid import UUID
+
+from app.core.errors import AuthorizationError
+from app.core.security import ActorContext
+from app.interfaces.clock import Clock
+from app.interfaces.hierarchy import HierarchyRepository
+from app.interfaces.master_data import MasterDataRepository
+from app.models.enums import CanonicalRole, Role
+from app.models.hierarchy import AdministrativeUnitType, OfficeType
+
+
+class ComplaintAccessAction(StrEnum):
+    """Explicit action classification keeping scope checks distinct from mutations."""
+
+    READ = "read"
+    MANAGE = "manage"
+    SIGN_OFF_SENSITIVE = "sign_off_sensitive"
+
+
+# Role-level sensitive sign-off capability (jurisdiction must STILL be checked separately).
+SENSITIVE_SIGN_OFF_ROLES: frozenset[CanonicalRole] = frozenset(
+    {
+        CanonicalRole.LOCAL_SUPERVISOR,
+        CanonicalRole.AUTHORITY_HEAD,
+        CanonicalRole.COLLECTOR,
+        CanonicalRole.SYSTEM_ADMIN,
+    }
+)
+
+_RURAL_UNIT_TYPES: frozenset[AdministrativeUnitType] = frozenset(
+    {
+        AdministrativeUnitType.TALUKA,
+        AdministrativeUnitType.GRAM_PANCHAYAT,
+        AdministrativeUnitType.VILLAGE,
+    }
+)
+
+_URBAN_UNIT_TYPES: frozenset[AdministrativeUnitType] = frozenset(
+    {
+        AdministrativeUnitType.URBAN_LOCAL_BODY,
+        AdministrativeUnitType.MUNICIPAL_ZONE,
+        AdministrativeUnitType.WARD,
+    }
+)
+
+_ALLOWED_ROLE_OFFICE_UNIT_PAIRS: dict[
+    CanonicalRole, frozenset[tuple[OfficeType, AdministrativeUnitType]]
+] = {
+    CanonicalRole.COLLECTOR: frozenset(
+        {(OfficeType.COLLECTORATE, AdministrativeUnitType.DISTRICT)}
+    ),
+    CanonicalRole.AUTHORITY_HEAD: frozenset(
+        {
+            (OfficeType.ZILLA_PARISHAD, AdministrativeUnitType.DISTRICT),
+            (OfficeType.ULB_HQ, AdministrativeUnitType.URBAN_LOCAL_BODY),
+        }
+    ),
+    CanonicalRole.LOCAL_SUPERVISOR: frozenset(
+        {
+            (OfficeType.BDO_OFFICE, AdministrativeUnitType.TALUKA),
+            (OfficeType.MUNICIPAL_ZONE_OFFICE, AdministrativeUnitType.MUNICIPAL_ZONE),
+        }
+    ),
+    CanonicalRole.LOCAL_OFFICER: frozenset(
+        {
+            (OfficeType.GRAM_PANCHAYAT_OFFICE, AdministrativeUnitType.GRAM_PANCHAYAT),
+            (OfficeType.GRAM_PANCHAYAT_OFFICE, AdministrativeUnitType.VILLAGE),
+            (OfficeType.MUNICIPAL_DEPT_OFFICE, AdministrativeUnitType.WARD),
+            (OfficeType.MUNICIPAL_DEPT_OFFICE, AdministrativeUnitType.MUNICIPAL_ZONE),
+            (OfficeType.MUNICIPAL_DEPT_OFFICE, AdministrativeUnitType.URBAN_LOCAL_BODY),
+        }
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedScope:
+    """Single immutable, validated active assignment scope.
+
+    Never pool assignment roles separately from their office or jurisdiction unit.
+    """
+
+    assignment_id: UUID
+    assignment_role: CanonicalRole
+    office_id: UUID
+    office_type: OfficeType
+    office_administrative_unit_id: UUID
+    office_department_id: UUID | None
+    office_department_code: str | None
+    jurisdiction_unit_id: UUID
+    jurisdiction_unit_type: AdministrativeUnitType
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _is_role_office_unit_consistent(
+    *,
+    role: CanonicalRole,
+    office_type: OfficeType,
+    unit_type: AdministrativeUnitType,
+) -> bool:
+    allowed_pairs = _ALLOWED_ROLE_OFFICE_UNIT_PAIRS.get(role)
+    if not allowed_pairs:
+        return False
+    return (office_type, unit_type) in allowed_pairs
+
+
+class HierarchicalAuthorizationService:
+    """Centralized, fail-closed authorization evaluator backed by HierarchyRepository."""
+
+    def __init__(
+        self,
+        *,
+        hierarchy_repo: HierarchyRepository,
+        master_data_repo: MasterDataRepository | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        self._hierarchy = hierarchy_repo
+        self._master_data = master_data_repo
+        self._clock = clock
+
+    def _now_utc(self, now: datetime | None) -> datetime:
+        if now is not None:
+            return _ensure_utc(now)
+        if self._clock is not None:
+            return _ensure_utc(self._clock.now_utc())
+        return datetime.now(UTC)
+
+    @staticmethod
+    def resolve_canonical_role(actor: ActorContext) -> CanonicalRole | None:
+        """Return the actor's normalized canonical human role, or None for AI_SYSTEM."""
+        return actor.canonical_role
+
+    @staticmethod
+    def can_perform_system_admin_action(actor: ActorContext) -> bool:
+        """Only SYSTEM_ADMIN (or legacy ADMIN) may perform system-admin mutations."""
+        return actor.canonical_role is CanonicalRole.SYSTEM_ADMIN
+
+    @staticmethod
+    def can_sign_off_sensitive_complaint(actor: ActorContext) -> bool:
+        """Role-level sensitive sign-off capability only.
+
+        Callers MUST still verify complaint jurisdiction scope separately.
+        """
+        canonical = actor.canonical_role
+        return canonical in SENSITIVE_SIGN_OFF_ROLES if canonical is not None else False
+
+    async def _load_department_code_by_id(self) -> dict[UUID, str]:
+        if self._master_data is None:
+            return {}
+        departments = await self._master_data.list_departments(
+            active_only=False,
+            limit=1000,
+            offset=0,
+        )
+        return {d.id: d.department_code.strip().lower() for d in departments}
+
+    async def resolve_active_scopes(
+        self,
+        actor: ActorContext,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[ResolvedScope, ...]:
+        """Resolve all valid, active, time-bounded, structurally consistent assignments."""
+        canonical = self.resolve_canonical_role(actor)
+        if canonical in (None, CanonicalRole.CITIZEN):
+            return ()
+
+        current_utc = self._now_utc(now)
+        assignments = await self._hierarchy.list_user_assignments(
+            user_actor_id=actor.actor_id,
+            active_only=True,
+        )
+        if not assignments:
+            return ()
+
+        dept_code_by_id: dict[UUID, str] | None = None
+        scopes: list[ResolvedScope] = []
+        for assignment in assignments:
+            if not assignment.is_active:
+                continue
+            eff_from = _ensure_utc(assignment.effective_from)
+            if eff_from > current_utc:
+                continue
+            if assignment.effective_to is not None and current_utc > _ensure_utc(
+                assignment.effective_to
+            ):
+                continue
+
+            office = await self._hierarchy.get_office_by_id(assignment.office_id)
+            if office is None or not office.is_active:
+                continue
+            jur_unit = await self._hierarchy.get_unit_by_id(assignment.jurisdiction_unit_id)
+            if jur_unit is None or not jur_unit.is_active:
+                continue
+
+            # Reject inconsistent role/office/unit pairings fail-closed.
+            if not _is_role_office_unit_consistent(
+                role=assignment.canonical_role,
+                office_type=office.office_type,
+                unit_type=jur_unit.unit_type,
+            ):
+                continue
+
+            valid_hierarchy = await self._hierarchy.is_unit_or_descendant(
+                ancestor_unit_id=office.administrative_unit_id,
+                candidate_unit_id=assignment.jurisdiction_unit_id,
+            )
+            if not valid_hierarchy:
+                continue
+
+            resolved_dept_code: str | None = None
+            if office.department_id is not None:
+                if dept_code_by_id is None:
+                    dept_code_by_id = await self._load_department_code_by_id()
+                resolved_dept_code = dept_code_by_id.get(office.department_id)
+
+            scopes.append(
+                ResolvedScope(
+                    assignment_id=assignment.id,
+                    assignment_role=assignment.canonical_role,
+                    office_id=office.id,
+                    office_type=office.office_type,
+                    office_administrative_unit_id=office.administrative_unit_id,
+                    office_department_id=office.department_id,
+                    office_department_code=resolved_dept_code,
+                    jurisdiction_unit_id=assignment.jurisdiction_unit_id,
+                    jurisdiction_unit_type=jur_unit.unit_type,
+                )
+            )
+        return tuple(scopes)
+
+    @staticmethod
+    def _department_scope_matches(
+        scope: ResolvedScope,
+        complaint_department_code: str | None,
+    ) -> bool:
+        """Check department match without comparing UUIDs directly to string codes.
+
+        If the office is department-scoped and mapping failed (None), fail closed.
+        """
+        if scope.office_department_id is None:
+            return True
+        if scope.office_department_code is None:
+            return False
+        if not complaint_department_code or not complaint_department_code.strip():
+            return False
+        return scope.office_department_code == complaint_department_code.strip().lower()
+
+    async def _scope_allows_complaint(
+        self,
+        scope: ResolvedScope,
+        *,
+        action: ComplaintAccessAction,
+        complaint_unit_id: UUID | None,
+        complaint_office_id: UUID | None,
+        complaint_department_code: str | None,
+    ) -> bool:
+        is_legacy = complaint_unit_id is None and complaint_office_id is None
+
+        if is_legacy:
+            # Explicit legacy policy: only collector (READ only) with active district assignment.
+            return (
+                scope.assignment_role is CanonicalRole.COLLECTOR
+                and scope.jurisdiction_unit_type is AdministrativeUnitType.DISTRICT
+                and action is ComplaintAccessAction.READ
+            )
+
+        # If a complaint only carries assigned_office_id, derive its unit from that active office.
+        target_unit_id = complaint_unit_id
+        if target_unit_id is None and complaint_office_id is not None:
+            complaint_office = await self._hierarchy.get_office_by_id(complaint_office_id)
+            if complaint_office is None or not complaint_office.is_active:
+                return False
+            target_unit_id = complaint_office.administrative_unit_id
+        if target_unit_id is None:
+            return False
+
+        target_unit = await self._hierarchy.get_unit_by_id(target_unit_id)
+        if target_unit is None:
+            return False
+
+        in_subtree = await self._hierarchy.is_unit_or_descendant(
+            ancestor_unit_id=scope.jurisdiction_unit_id,
+            candidate_unit_id=target_unit_id,
+        )
+        if not in_subtree:
+            return False
+
+        role = scope.assignment_role
+        if role is CanonicalRole.COLLECTOR:
+            # Collector has district-wide read/oversight and sensitive sign-off capability,
+            # NOT direct complaint mutation permissions.
+            return action in {
+                ComplaintAccessAction.READ,
+                ComplaintAccessAction.SIGN_OFF_SENSITIVE,
+            }
+
+        if role is CanonicalRole.AUTHORITY_HEAD:
+            if scope.office_type is OfficeType.ZILLA_PARISHAD:
+                return target_unit.unit_type in _RURAL_UNIT_TYPES
+            if scope.office_type is OfficeType.ULB_HQ:
+                return target_unit.unit_type in _URBAN_UNIT_TYPES
+            return False
+
+        if role is CanonicalRole.LOCAL_SUPERVISOR:
+            return self._department_scope_matches(scope, complaint_department_code)
+
+        if role is CanonicalRole.LOCAL_OFFICER:
+            if action is ComplaintAccessAction.SIGN_OFF_SENSITIVE:
+                return False
+            return self._department_scope_matches(scope, complaint_department_code)
+
+        return False
+
+    async def can_access_complaint(
+        self,
+        actor: ActorContext,
+        *,
+        action: ComplaintAccessAction = ComplaintAccessAction.READ,
+        complaint_unit_id: UUID | None = None,
+        complaint_office_id: UUID | None = None,
+        complaint_department_code: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Evaluate whether actor may perform action on a complaint (fail closed)."""
+        canonical = self.resolve_canonical_role(actor)
+        if canonical is None or actor.role is Role.AI_SYSTEM:
+            return False
+        if canonical is CanonicalRole.CITIZEN:
+            return False
+        if canonical is CanonicalRole.SYSTEM_ADMIN:
+            return True
+
+        scopes = await self.resolve_active_scopes(actor, now=now)
+        if not scopes:
+            # Unassigned staff always fail closed, regardless of actor.department_code.
+            return False
+
+        for scope in scopes:
+            if await self._scope_allows_complaint(
+                scope,
+                action=action,
+                complaint_unit_id=complaint_unit_id,
+                complaint_office_id=complaint_office_id,
+                complaint_department_code=complaint_department_code,
+            ):
+                return True
+        return False
+
+    async def enforce_complaint_access(
+        self,
+        actor: ActorContext,
+        *,
+        action: ComplaintAccessAction = ComplaintAccessAction.READ,
+        complaint_unit_id: UUID | None = None,
+        complaint_office_id: UUID | None = None,
+        complaint_department_code: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Raise AuthorizationError if actor lacks permission for the complaint action."""
+        allowed = await self.can_access_complaint(
+            actor,
+            action=action,
+            complaint_unit_id=complaint_unit_id,
+            complaint_office_id=complaint_office_id,
+            complaint_department_code=complaint_department_code,
+            now=now,
+        )
+        if not allowed:
+            raise AuthorizationError(
+                "You do not have permission to access this complaint within your assigned "
+                "jurisdiction and role."
+            )

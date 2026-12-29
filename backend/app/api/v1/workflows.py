@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
-from app.api.dependencies import get_complaint_workflow_service, require_roles
+from app.api.dependencies import get_complaint_workflow_service, get_container, require_roles
 from app.core.logging import request_id_var
 from app.core.security import ActorContext
 from app.models.enums import Channel, ComplaintStatus, Role
@@ -288,6 +288,7 @@ async def list_citizen_complaints(
 @citizen_router.get("/complaints/{complaint_id}", response_model=CitizenComplaintDetailResponse)
 async def get_citizen_complaint_detail(
     complaint_id: str,
+    request: Request,
     actor: Annotated[
         ActorContext,
         Depends(require_roles(Role.STUDENT)),
@@ -296,7 +297,26 @@ async def get_citizen_complaint_detail(
 ) -> CitizenComplaintDetailResponse:
     """Retrieve citizen-safe complaint status and permitted updates strictly owned by caller."""
     rec, updates = await workflow_service.get_citizen_complaint_detail(actor, complaint_id)
-    return CitizenComplaintDetailResponse.from_pair(rec, updates)
+    container = get_container(request)
+    dept_name: str | None = None
+    if rec.assigned_department_code:
+        dept = await container.master_data_repository.get_department(rec.assigned_department_code)
+        if dept is not None:
+            dept_name = dept.department_name
+    sla_hours = 168
+    cats = await container.master_data_repository.list_by_category_code(
+        rec.category_code, active_only=True
+    )
+    if cats and cats[0].default_sla_days:
+        sla_hours = cats[0].default_sla_days * 24
+    sla_due_at = rec.created_at + timedelta(hours=sla_hours)
+    return CitizenComplaintDetailResponse.from_pair(
+        rec,
+        updates,
+        assigned_department_name=dept_name,
+        sla_hours=sla_hours,
+        sla_due_at=sla_due_at,
+    )
 
 
 @citizen_router.post(

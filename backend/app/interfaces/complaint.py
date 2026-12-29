@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Protocol
+from uuid import UUID
 
 from app.models.complaint import CategoryOption, ComplaintRecord
 from app.models.enums import Channel, ComplaintStatus, UrgencyLevel
@@ -95,6 +96,17 @@ class ComplaintRepository(Protocol):
         assigned_at: datetime,
     ) -> ComplaintRecord:
         """Persist assignment metadata and status update atomically."""
+        ...
+
+    async def set_initial_routing(
+        self,
+        *,
+        complaint_id: str,
+        department_code: str | None,
+        assigned_office_id: UUID | None,
+        updated_at: datetime,
+    ) -> ComplaintRecord:
+        """Persist initial deterministic department/office routing without assigning an officer."""
         ...
 
     async def propose_resolution(

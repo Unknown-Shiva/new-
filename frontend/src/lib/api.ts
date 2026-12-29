@@ -77,6 +77,7 @@ export interface ApiFetchOptions {
   token?: string | null;
   body?: unknown;
   headers?: Record<string, string>;
+  signal?: AbortSignal;
   onUnauthorized?: () => void;
 }
 
@@ -111,6 +112,7 @@ export async function apiFetch<T = unknown>(
     method: options.method ?? "GET",
     headers,
     body,
+    signal: options.signal,
     cache: "no-store",
   });
 

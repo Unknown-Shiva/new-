@@ -60,6 +60,15 @@ class DevLoginRequest(BaseModel):
     role: Role
 
 
+class PrototypeContextRequest(BaseModel):
+    """Prototype department/role context switcher (strictly disabled in production)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Role = Role.OFFICER
+    department_code: str | None = Field(default=None, max_length=64)
+
+
 class CitizenChallengeRequest(BaseModel):
     """Request issuing a single-use channel verification challenge for citizen portal access."""
 
@@ -186,6 +195,8 @@ class StaffComplaintListItemResponse(BaseModel):
     requires_identity_hiding: bool
     assigned_department_code: str | None = None
     assigned_officer_id: str | None = None
+    administrative_unit_id: UUID | None = None
+    assigned_office_id: UUID | None = None
     incident_id: str | None = None
     sla_risk_level: str | None = None
     sla_breach_probability: float | None = None
@@ -212,6 +223,8 @@ class StaffComplaintListItemResponse(BaseModel):
             requires_identity_hiding=item.requires_identity_hiding,
             assigned_department_code=item.assigned_department_code,
             assigned_officer_id=item.assigned_officer_id,
+            administrative_unit_id=rec.administrative_unit_id,
+            assigned_office_id=rec.assigned_office_id,
             incident_id=item.incident_id,
             sla_risk_level=item.sla_risk_level,
             sla_breach_probability=item.sla_breach_probability,
@@ -266,6 +279,8 @@ class StaffComplaintDetailResponse(BaseModel):
     assigned_department_code: str | None = None
     assigned_officer_id: str | None = None
     assigned_at: datetime | None = None
+    administrative_unit_id: UUID | None = None
+    assigned_office_id: UUID | None = None
     resolution_summary: str | None = None
     resolution_proposed_by: str | None = None
     resolution_proposed_at: datetime | None = None
@@ -304,6 +319,8 @@ class StaffComplaintDetailResponse(BaseModel):
             assigned_department_code=rec.assigned_department_code,
             assigned_officer_id=rec.assigned_officer_id,
             assigned_at=rec.assigned_at,
+            administrative_unit_id=rec.administrative_unit_id,
+            assigned_office_id=rec.assigned_office_id,
             resolution_summary=rec.resolution_summary,
             resolution_proposed_by=rec.resolution_proposed_by,
             resolution_proposed_at=rec.resolution_proposed_at,
@@ -450,6 +467,10 @@ class CitizenComplaintDetailResponse(BaseModel):
     dispute_count: int
     last_disputed_at: datetime | None = None
     last_dispute_reason: str | None = None
+    assigned_department_code: str | None = None
+    assigned_department_name: str | None = None
+    sla_hours: int | None = None
+    sla_due_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     updates: list[ComplaintCommunicationResponse] = Field(default_factory=list)
@@ -459,6 +480,10 @@ class CitizenComplaintDetailResponse(BaseModel):
         cls,
         rec: ComplaintRecord,
         updates: tuple[ComplaintCommunicationRecord, ...],
+        *,
+        assigned_department_name: str | None = None,
+        sla_hours: int | None = None,
+        sla_due_at: datetime | None = None,
     ) -> CitizenComplaintDetailResponse:
         return cls(
             complaint_id=rec.complaint_id,
@@ -476,6 +501,10 @@ class CitizenComplaintDetailResponse(BaseModel):
             dispute_count=rec.dispute_count,
             last_disputed_at=rec.last_disputed_at,
             last_dispute_reason=rec.last_dispute_reason,
+            assigned_department_code=rec.assigned_department_code,
+            assigned_department_name=assigned_department_name,
+            sla_hours=sla_hours,
+            sla_due_at=sla_due_at,
             created_at=rec.created_at,
             updated_at=rec.updated_at,
             updates=[ComplaintCommunicationResponse.from_record(u) for u in updates],

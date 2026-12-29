@@ -36,6 +36,7 @@ from app.infrastructure.complaint_repository import (
     InMemoryCategoryRepository,
     InMemoryComplaintRepository,
 )
+from app.infrastructure.hierarchy_repository import InMemoryHierarchyRepository
 from app.infrastructure.historical_repository import InMemoryHistoricalRepository
 from app.infrastructure.master_data_repository import InMemoryMasterDataRepository
 from app.infrastructure.observability import LangfuseCompatibleTracer, NoOpObservabilityTracer
@@ -68,11 +69,13 @@ from app.prediction.services.prioritization_service import PrioritizationService
 from app.prediction.services.recurrence_prediction_service import RecurrencePredictionService
 from app.prediction.services.sla_prediction_service import SLAPredictionService
 from app.realtime.broker import RealtimeEventBroker
+from app.services.authorization_service import HierarchicalAuthorizationService
 from app.services.complaint_service import ComplaintService
 from app.services.complaint_workflow_service import ComplaintWorkflowService
 from app.services.master_data_service import MasterDataService
 from app.services.observability_service import ObservabilityService
 from app.services.policy_service import PolicyService
+from app.services.routing_service import JurisdictionRoutingService
 
 
 class FixedClock:
@@ -178,6 +181,7 @@ def make_test_container(
     citizen_challenge_repository = InMemoryCitizenChallengeRepository()
     worker_heartbeat_repository = InMemoryWorkerHeartbeatRepository()
     master_data_repository = InMemoryMasterDataRepository()
+    hierarchy_repository = InMemoryHierarchyRepository()
     historical_repository = InMemoryHistoricalRepository(
         complaint_repository=complaint_repository,
         schema_dimensions=settings.embedding_dimensions,
@@ -229,6 +233,15 @@ def make_test_container(
         clock=resolved_clock,
         settings=settings,
         transaction_manager=transaction_manager,
+    )
+    authorization_service = HierarchicalAuthorizationService(
+        hierarchy_repo=hierarchy_repository,
+        master_data_repo=master_data_repository,
+        clock=resolved_clock,
+    )
+    routing_service = JurisdictionRoutingService(
+        hierarchy_repo=hierarchy_repository,
+        master_data_repo=master_data_repository,
     )
     policy_service = PolicyService(
         master_repo=master_data_repository,
@@ -320,6 +333,7 @@ def make_test_container(
         category_repository=category_repository,
         transaction_manager=transaction_manager,
         master_data_repository=master_data_repository,
+        hierarchy_repository=hierarchy_repository,
         policy_service=policy_service,
         notification_service=notification_service,
         realtime_broker=realtime_broker,
@@ -402,6 +416,7 @@ def make_test_container(
         citizen_challenge_repository=citizen_challenge_repository,
         worker_heartbeat_repository=worker_heartbeat_repository,
         master_data_repository=master_data_repository,
+        hierarchy_repository=hierarchy_repository,
         policy_repository=policy_repository,
         historical_repository=historical_repository,
         prediction_repository=prediction_repository,
@@ -409,6 +424,8 @@ def make_test_container(
         embedding_provider=resolved_embedding_provider,
         embedding_service=embedding_service,
         master_data_service=master_data_service,
+        authorization_service=authorization_service,
+        routing_service=routing_service,
         policy_service=policy_service,
         historical_import_service=historical_import_service,
         historical_retrieval_service=historical_retrieval_service,

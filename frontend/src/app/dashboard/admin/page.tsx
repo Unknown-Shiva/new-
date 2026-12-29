@@ -6,6 +6,7 @@ import { Field, KpiRow, KpiSkeleton, ListSkeleton, Notice, SectionTitle } from "
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatDate, humanize, plural } from "@/lib/format";
+import { invalidateMasterListsCache } from "@/lib/masterLists";
 import { CategoryListResponse, DepartmentItem, DepartmentListResponse } from "@/lib/types";
 
 interface MasterDataImportSummary {
@@ -91,6 +92,7 @@ export default function AdminConsolePage() {
       });
       setImportSummary(res);
       if (!dryRun && res.valid) {
+        invalidateMasterListsCache();
         await loadMasterData();
       }
     } catch (err) {

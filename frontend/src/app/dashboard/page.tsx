@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/AppShell";
 import { RiskBadge, StatusBadge } from "@/components/StatusBadge";
@@ -24,52 +24,89 @@ export default function OfficerDashboardPage() {
   const [recs, setRecs] = useState<ProactiveRecommendation[]>([]);
   const { categoryName, departmentName } = useMasterLists();
   const [error, setError] = useState<string | null>(null);
+  const [analyticsNote, setAnalyticsNote] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadData = useCallback(async () => {
     if (!session?.accessToken) return;
-    try {
-      const [sumRes, slaRes, queueRes, recRes] = await Promise.all([
-        apiFetch<OfficerDashboardSummary>("/staff/dashboard/summary", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<SLAOverviewResponse>("/analytics/sla", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<{ items: StaffComplaintListItem[] }>("/staff/complaints?limit=100", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<{ items: ProactiveRecommendation[] }>(
-          "/recommendations?status=pending_review&limit=6",
-          {
-            token: session.accessToken,
-            onUnauthorized: logout,
-          },
-        ),
-      ]);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const opts = { token: session.accessToken, onUnauthorized: logout, signal: controller.signal };
+
+    const [sumRes, queueRes, slaRes, recRes] = await Promise.allSettled([
+      apiFetch<OfficerDashboardSummary>("/staff/dashboard/summary", opts).then((res) => {
+        if (!controller.signal.aborted) {
+          setSummary(res);
+          setError(null);
+        }
+        return res;
+      }),
+      apiFetch<{ items: StaffComplaintListItem[] }>("/staff/complaints?limit=50", opts).then(
+        (res) => {
+          if (!controller.signal.aborted) {
+            setQueue(res.items);
+          }
+          return res;
+        },
+      ),
+      apiFetch<SLAOverviewResponse>("/analytics/sla", opts).then((res) => {
+        if (!controller.signal.aborted) {
+          setSlaOverview(res);
+          setAnalyticsNote(null);
+        }
+        return res;
+      }),
+      apiFetch<{ items: ProactiveRecommendation[] }>(
+        "/recommendations?status=pending_review&limit=6",
+        opts,
+      ).then((res) => {
+        if (!controller.signal.aborted) {
+          setRecs(res.items);
+        }
+        return res;
+      }),
+    ]);
+
+    if (controller.signal.aborted) return;
+    const coreFailed = sumRes.status === "rejected" && queueRes.status === "rejected";
+    if (coreFailed) {
+      const reason = sumRes.reason;
+      if (!(reason instanceof DOMException && reason.name === "AbortError")) {
+        setError(
+          reason instanceof ApiError
+            ? reason.message
+            : "We could not load the overview. Please try again.",
+        );
+      }
+      return;
+    }
+    if (slaRes.status === "rejected" && !(slaRes.reason instanceof DOMException && slaRes.reason.name === "AbortError")) {
+      setAnalyticsNote("SLA risk ranking is temporarily delayed; showing active complaints by recency.");
+    } else if (recRes.status === "rejected" && !(recRes.reason instanceof DOMException && recRes.reason.name === "AbortError")) {
+      setAnalyticsNote("Proactive recommendations panel failed to refresh.");
+    } else {
       setError(null);
-      setSummary(sumRes);
-      setSlaOverview(slaRes);
-      setQueue(queueRes.items);
-      setRecs(recRes.items);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "We could not load the overview. Please try again.");
     }
   }, [session?.accessToken, logout]);
 
   useEffect(() => {
     void loadData();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadData, eventSeq]);
 
   const complaints = new Map(queue.map((item) => [item.complaint_id, item]));
-  const actFirst = [...(slaOverview?.items ?? [])]
+  const actFirstSla = [...(slaOverview?.items ?? [])]
     .sort(
       (a, b) =>
         Number(b.is_already_overdue) - Number(a.is_already_overdue) ||
         a.hours_remaining - b.hours_remaining,
     )
+    .slice(0, 8);
+  const fallbackActFirst = queue
+    .filter((item) => item.status !== "resolved" && item.status !== "closed")
     .slice(0, 8);
   const toReview = summary?.awaiting_human_review ?? 0;
   const risks = Object.entries(slaOverview?.risk_distribution ?? {});
@@ -103,7 +140,7 @@ export default function OfficerDashboardPage() {
         </Notice>
       )}
 
-      {!summary || !slaOverview ? (
+      {!summary && queue.length === 0 ? (
         !error && (
           <>
             <KpiSkeleton count={5} />
@@ -112,42 +149,51 @@ export default function OfficerDashboardPage() {
         )
       ) : (
         <>
-          <KpiRow
-            label="Key figures"
-            items={[
-              {
-                label: "Overdue",
-                value: summary.overdue_complaints,
-                note: "Open past the target time",
-                alarm: summary.overdue_complaints > 0,
-                link: { href: "/dashboard/complaints?target=overdue", label: "See overdue" },
-              },
-              {
-                label: "Due soon",
-                value: slaOverview.approaching_sla_deadline_count,
-                note: "Less than 24 hours left",
-                link: { href: "#act-first", label: "See the order" },
-              },
-              {
-                label: "Likely to be late",
-                value: summary.high_risk_complaints,
-                note: "High or critical risk. Experimental estimate",
-                link: { href: "/dashboard/complaints?target=high_risk", label: "See at risk" },
-              },
-              {
-                label: "Reopened by citizens",
-                value: summary.reopened_complaints,
-                note: "The citizen said it was not fixed",
-                link: { href: "/dashboard/complaints?status=reopened", label: "See reopened" },
-              },
-              {
-                label: "Active incidents",
-                value: summary.active_incidents,
-                note: "Several complaints about one problem",
-                link: { href: "/dashboard/incidents", label: "See incidents" },
-              },
-            ]}
-          />
+          {analyticsNote && (
+            <Notice tone="error" onRetry={() => void loadData()}>
+              {analyticsNote}
+            </Notice>
+          )}
+          {summary ? (
+            <KpiRow
+              label="Key figures"
+              items={[
+                {
+                  label: "Overdue",
+                  value: summary.overdue_complaints,
+                  note: "Open past the target time",
+                  alarm: summary.overdue_complaints > 0,
+                  link: { href: "/dashboard/complaints?target=overdue", label: "See overdue" },
+                },
+                {
+                  label: "Due soon",
+                  value: slaOverview ? slaOverview.approaching_sla_deadline_count : "…",
+                  note: "Less than 24 hours left",
+                  link: { href: "#act-first", label: "See the order" },
+                },
+                {
+                  label: "Likely to be late",
+                  value: summary.high_risk_complaints,
+                  note: "High or critical risk. Experimental estimate",
+                  link: { href: "/dashboard/complaints?target=high_risk", label: "See at risk" },
+                },
+                {
+                  label: "Reopened by citizens",
+                  value: summary.reopened_complaints,
+                  note: "The citizen said it was not fixed",
+                  link: { href: "/dashboard/complaints?status=reopened", label: "See reopened" },
+                },
+                {
+                  label: "Active incidents",
+                  value: summary.active_incidents,
+                  note: "Several complaints about one problem",
+                  link: { href: "/dashboard/incidents", label: "See incidents" },
+                },
+              ]}
+            />
+          ) : (
+            <KpiSkeleton count={5} />
+          )}
 
           <div className="grid gap-x-16 gap-y-12 xl:grid-cols-[minmax(0,2.1fr)_minmax(0,1fr)]">
             <section id="act-first" className="scroll-mt-24">
@@ -160,13 +206,13 @@ export default function OfficerDashboardPage() {
               >
                 Act on these first
               </SectionTitle>
-              {actFirst.length === 0 ? (
+              {actFirstSla.length === 0 && fallbackActFirst.length === 0 ? (
                 <p className="mt-4 text-[17px] text-iron">
                   No open complaints. New ones appear here as they arrive.
                 </p>
-              ) : (
+              ) : actFirstSla.length > 0 ? (
                 <ul className="mt-3 divide-y divide-brand-100">
-                  {actFirst.map((item) => {
+                  {actFirstSla.map((item) => {
                     const row = complaints.get(item.complaint_id);
                     return (
                       <li
@@ -204,6 +250,39 @@ export default function OfficerDashboardPage() {
                       </li>
                     );
                   })}
+                </ul>
+              ) : (
+                <ul className="mt-3 divide-y divide-brand-100">
+                  {fallbackActFirst.map((row) => (
+                    <li
+                      key={row.complaint_id}
+                      className="grid gap-x-8 gap-y-1.5 py-5 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,0.9fr)]"
+                    >
+                      <div>
+                        <Link
+                          href={`/dashboard/complaints/${row.complaint_id}`}
+                          className="text-[18px] leading-6 font-semibold underline-offset-4 hover:underline"
+                        >
+                          {categoryName(row.category_code, row.category_label)}
+                        </Link>
+                        <p className="mt-0.5 text-[16px] text-iron">
+                          {row.location && `${row.location}, `}
+                          <span className="tabular-nums">{row.complaint_id}</span>
+                        </p>
+                      </div>
+                      <div className="text-[16px]">
+                        <StatusBadge value={row.status} />
+                        <p className="mt-0.5 text-iron">
+                          {departmentName(row.assigned_department_code) ?? "No department yet"}
+                        </p>
+                      </div>
+                      <div className="text-[16px]">
+                        <p className="text-iron">
+                          Late risk: <RiskBadge value={row.sla_risk_level ?? "unknown"} />
+                        </p>
+                      </div>
+                    </li>
+                  ))}
                 </ul>
               )}
             </section>

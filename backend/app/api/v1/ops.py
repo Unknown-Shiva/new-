@@ -35,10 +35,17 @@ async def get_operational_status(
     container = get_container(request)
     settings = container.settings
     db_health = await container.database_probe.check_health()
-    failed_notifs = await container.notification_repository.count_failed()
-    failed_webhooks = await container.webhook_event_repository.count_failed()
-    telemetry = container.ops_tracker.snapshot()
-    persisted_hb = await container.worker_heartbeat_repository.get_latest("default")
+    if container.database_manager is not None:
+        async with container.database_manager.read_session():
+            failed_notifs = await container.notification_repository.count_failed()
+            failed_webhooks = await container.webhook_event_repository.count_failed()
+            telemetry = container.ops_tracker.snapshot()
+            persisted_hb = await container.worker_heartbeat_repository.get_latest("default")
+    else:
+        failed_notifs = await container.notification_repository.count_failed()
+        failed_webhooks = await container.webhook_event_repository.count_failed()
+        telemetry = container.ops_tracker.snapshot()
+        persisted_hb = await container.worker_heartbeat_repository.get_latest("default")
     if persisted_hb is not None:
         age_seconds = max(
             0.0,

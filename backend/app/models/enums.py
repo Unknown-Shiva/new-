@@ -212,3 +212,31 @@ class WebhookProcessingStatus(StrEnum):
     PROCESSED = "processed"
     FAILED = "failed"
     DUPLICATE = "duplicate"
+
+
+class SentimentLabel(StrEnum):
+    """Advisory citizen sentiment classification for triage prioritization."""
+
+    URGENT_DISTRESSED = "urgent_distressed"
+    NEGATIVE = "negative"
+    NEUTRAL = "neutral"
+    POSITIVE = "positive"
+
+
+class AssignmentSource(StrEnum):
+    """Origin of a complaint assignment or reassignment decision."""
+
+    AUTOMATIC_POLICY = "automatic_policy"
+    AUTOMATIC_RECLASSIFICATION = "automatic_reclassification"
+    MANUAL_SUPERVISOR = "manual_supervisor"
+    MANUAL_OFFICER = "manual_officer"
+    UNASSIGNED_FALLBACK = "unassigned_fallback"
+    OFFICER_UNASSIGNED = "officer_unassigned"
+
+
+class RoutingStatus(StrEnum):
+    """Lifecycle state of deterministic department/officer routing."""
+
+    PENDING_ROUTING = "pending_routing"
+    AWAITING_OFFICER = "awaiting_officer"
+    ASSIGNED = "assigned"

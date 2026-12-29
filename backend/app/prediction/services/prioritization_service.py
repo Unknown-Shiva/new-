@@ -266,7 +266,7 @@ class PrioritizationService:
 
         async with self._tx.transaction():
             complaints = await self._pred_repo.list_all_complaints(limit=500)
-            workload = await self._sla_service.load_workload()
+            workload = await self._sla_service.load_workload(complaints=complaints)
             for comp in complaints:
                 if comp.status not in {
                     ComplaintStatus.AWAITING_REVIEW,
@@ -280,9 +280,7 @@ class PrioritizationService:
                         else None
                     )
                     if comp_dept is None:
-                        p_ctx = await self._pred_repo.get_complaint_policy_context(
-                            comp.complaint_id
-                        )
+                        p_ctx = workload.policy_contexts.get(comp.complaint_id)
                         comp_dept = (
                             p_ctx.department_code.strip().lower()
                             if p_ctx and p_ctx.department_code

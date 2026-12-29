@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,12 +22,16 @@ from app.interfaces.clock import Clock
 from app.interfaces.complaint import ComplaintRepository
 from app.interfaces.master_data import MasterDataRepository
 from app.interfaces.observability import ObservabilityTracer
-from app.interfaces.prediction import PredictionRepository
+from app.interfaces.prediction import (
+    ComplaintPolicyContext,
+    PredictionRepository,
+)
 from app.models.audit import AuditEntry
 from app.models.complaint import ComplaintRecord
 from app.models.enums import ActorType, ComplaintStatus, UrgencyLevel
 from app.models.historical import HistoricalCaseRecord
 from app.models.ids import parse_complaint_id
+from app.models.master_data import GrievanceCategoryRecord
 from app.models.prediction import (
     FEATURE_SCHEMA_VERSION,
     PredictionStatus,
@@ -38,6 +42,7 @@ from app.models.prediction import (
 from app.prediction.evaluation.metrics import ModelDriftReport, compute_feature_drift_psi
 from app.prediction.features.extractor import (
     SYNTHETIC_CATEGORY_DEPARTMENT,
+    HistoricalFeatureRow,
     ObservationInput,
     extract_point_in_time_features,
     resolve_sla_target_days,
@@ -95,9 +100,15 @@ class SLAAnalyticsOverview(BaseModel):
 class SLAWorkload:
     """District-wide inputs that are the same for every prediction made in one request."""
 
-    historical_cases: Sequence[HistoricalCaseRecord]
+    historical_cases: Sequence[HistoricalFeatureRow]
     complaints: Sequence[ComplaintRecord]
     incident_counts: dict[str, int]
+    policy_contexts: dict[str, ComplaintPolicyContext] = field(default_factory=dict)
+    complaints_by_id: dict[str, ComplaintRecord] = field(default_factory=dict)
+    category_records: dict[tuple[str, str | None], GrievanceCategoryRecord] = field(
+        default_factory=dict
+    )
+    category_primary_dept: dict[UUID, str] = field(default_factory=dict)
 
 
 class SLAPredictionService:
@@ -151,8 +162,18 @@ class SLAPredictionService:
         complaint: ComplaintRecord,
         *,
         explicit_department: str | None,
+        workload: SLAWorkload | None = None,
     ) -> tuple[str | None, float, str | None, str | None, bool, bool]:
-        policy_ctx = await self._pred_repo.get_complaint_policy_context(complaint.complaint_id)
+        if workload is not None and complaint.complaint_id in workload.policy_contexts:
+            policy_ctx: ComplaintPolicyContext | None = workload.policy_contexts[
+                complaint.complaint_id
+            ]
+        elif workload is not None and workload.complaints_by_id:
+            # Workload preloaded all existing policy contexts in batch; absence means none recorded.
+            policy_ctx = None
+        else:
+            policy_ctx = await self._pred_repo.get_complaint_policy_context(complaint.complaint_id)
+
         dept_code = (
             explicit_department.strip().lower()
             if explicit_department and explicit_department.strip()
@@ -174,21 +195,39 @@ class SLAPredictionService:
                 dept_code = policy_ctx.department_code
 
         cat_norm = complaint.category_code.strip().lower()
-        if configured_sla is None and self._master_repo is not None:
-            try:
-                cat_rec = await self._master_repo.get_grievance_category(cat_norm, active_only=True)
-            except ValueError:
-                cat_rec = None
+        if configured_sla is None:
+            cat_rec: GrievanceCategoryRecord | None = None
+            if workload is not None and workload.category_records:
+                cat_rec = workload.category_records.get((cat_norm, None))
+                if cat_rec is None:
+                    cat_rec = next(
+                        (
+                            v
+                            for (c_code, _), v in workload.category_records.items()
+                            if c_code == cat_norm
+                        ),
+                        None,
+                    )
+            elif self._master_repo is not None:
+                try:
+                    cat_rec = await self._master_repo.get_grievance_category(
+                        cat_norm, active_only=True
+                    )
+                except ValueError:
+                    cat_rec = None
             if cat_rec is not None:
                 configured_sla = cat_rec.default_sla_days
                 sensitive = sensitive or cat_rec.is_sensitive
                 requires_hr = requires_hr or cat_rec.requires_human_review
                 if dept_code is None:
-                    pairs = await self._master_repo.list_mappings_for_category(
-                        cat_rec.id, active_only=True
-                    )
-                    if pairs:
-                        dept_code = pairs[0][1].department_code
+                    if workload is not None and workload.category_primary_dept:
+                        dept_code = workload.category_primary_dept.get(cat_rec.id)
+                    elif self._master_repo is not None:
+                        pairs = await self._master_repo.list_mappings_for_category(
+                            cat_rec.id, active_only=True
+                        )
+                        if pairs:
+                            dept_code = pairs[0][1].department_code
 
         if dept_code is None:
             dept_code = SYNTHETIC_CATEGORY_DEPARTMENT.get(cat_norm)
@@ -260,13 +299,65 @@ class SLAPredictionService:
             factors.append("Within normal category workload and historical resolution parameters")
         return tuple(factors)
 
-    async def load_workload(self) -> SLAWorkload:
-        """Load the shared inputs once, for callers that predict many complaints."""
-        return SLAWorkload(
-            historical_cases=await self._pred_repo.list_all_historical_cases(limit=5000),
-            complaints=await self._pred_repo.list_all_complaints(limit=2000),
-            incident_counts=await self._pred_repo.get_complaint_incident_counts(),
-        )
+    async def load_workload(
+        self,
+        *,
+        complaints: Sequence[ComplaintRecord] | None = None,
+        policy_contexts: dict[str, ComplaintPolicyContext] | None = None,
+    ) -> SLAWorkload:
+        """Load shared inputs once in a single read session for zero-N+1 predictions."""
+        async with self._tx.read_session():
+            summary_loader = getattr(self._pred_repo, "list_historical_summaries", None)
+            historical_cases: Sequence[HistoricalFeatureRow]
+            if summary_loader is not None:
+                historical_cases = await summary_loader(limit=5000)
+            else:
+                historical_cases = await self._pred_repo.list_all_historical_cases(limit=5000)
+
+            loaded_complaints = (
+                tuple(complaints)
+                if complaints is not None
+                else await self._pred_repo.list_all_complaints(limit=2000)
+            )
+            incident_counts = await self._pred_repo.get_complaint_incident_counts()
+
+            if policy_contexts is not None:
+                resolved_contexts = policy_contexts
+            else:
+                cids = [c.complaint_id for c in loaded_complaints]
+                batch_ctx_fn = getattr(self._pred_repo, "list_complaint_policy_contexts", None)
+                resolved_contexts = (
+                    await batch_ctx_fn(cids) if batch_ctx_fn is not None and cids else {}
+                )
+
+            cat_records: dict[tuple[str, str | None], GrievanceCategoryRecord] = {}
+            cat_primary_dept: dict[UUID, str] = {}
+            if self._master_repo is not None:
+                cats = await self._master_repo.list_grievance_categories(
+                    active_only=True, limit=500
+                )
+                for cr in cats:
+                    cat_records[(cr.category_code.lower(), cr.subcategory_code)] = cr
+                    if (
+                        cr.subcategory_code is None
+                        or (cr.category_code.lower(), None) not in cat_records
+                    ):
+                        cat_records[(cr.category_code.lower(), None)] = cr
+                list_all_maps = getattr(self._master_repo, "list_all_category_mappings", None)
+                if list_all_maps is not None:
+                    for m_rec, d_rec in await list_all_maps(active_only=True):
+                        if m_rec.category_id not in cat_primary_dept:
+                            cat_primary_dept[m_rec.category_id] = d_rec.department_code
+
+            return SLAWorkload(
+                historical_cases=historical_cases,
+                complaints=loaded_complaints,
+                incident_counts=incident_counts,
+                policy_contexts=resolved_contexts,
+                complaints_by_id={c.complaint_id: c for c in loaded_complaints},
+                category_records=cat_records,
+                category_primary_dept=cat_primary_dept,
+            )
 
     async def predict_for_complaint(
         self,
@@ -279,11 +370,15 @@ class SLAPredictionService:
         persist: bool = True,
         request_id: str | None = None,
         workload: SLAWorkload | None = None,
+        complaint: ComplaintRecord | None = None,
     ) -> SLAPredictionRecord:
         """Produce versioned SLA prediction distinguishing factual breach vs probability."""
         cleaned_id = complaint_id.strip().upper()
         parse_complaint_id(cleaned_id)
-        complaint = await self._complaint_repo.get_by_id(cleaned_id)
+        if complaint is None and workload is not None:
+            complaint = workload.complaints_by_id.get(cleaned_id)
+        if complaint is None:
+            complaint = await self._complaint_repo.get_by_id(cleaned_id)
         if complaint is None:
             raise NotFoundError(f"Complaint '{cleaned_id}' was not found.")
 
@@ -298,6 +393,7 @@ class SLAPredictionService:
         ) = await self._resolve_department_and_sla(
             complaint,
             explicit_department=department_code or complaint.assigned_department_code,
+            workload=workload,
         )
         eff_juris = jurisdiction or policy_juris
         eff_taluka = taluka or policy_taluka
@@ -568,68 +664,78 @@ class SLAPredictionService:
         """Compute active unresolved SLA overview separating overdue vs predicted risk."""
         now = self._clock.now_utc()
         dept_norm = department_code.strip().lower() if department_code else None
-        complaints = await self._pred_repo.list_all_complaints(
-            limit=max(limit, 500) if dept_norm is not None else limit
-        )
-        active = []
-        for comp in complaints:
-            if comp.status not in {ComplaintStatus.AWAITING_REVIEW, ComplaintStatus.UNDER_REVIEW}:
-                continue
-            if dept_norm is not None:
-                c_dept, _, _, _, _, _ = await self._resolve_department_and_sla(
-                    comp, explicit_department=comp.assigned_department_code
-                )
-                if not c_dept or c_dept.lower() != dept_norm:
-                    continue
-            active.append(comp)
-            if len(active) >= limit:
-                break
-        risk_dist: dict[str, int] = {r.value: 0 for r in RiskLevel}
-        overdue_cnt = 0
-        approaching_cnt = 0
-        likely_breach_cnt = 0
-        insufficient_cnt = 0
-        items: list[SLAAnalyticsItem] = []
+        async with self._tx.read_session():
+            complaints = await self._pred_repo.list_all_complaints(
+                limit=max(limit, 500) if dept_norm is not None else limit
+            )
+            open_candidates = [
+                c
+                for c in complaints
+                if c.status in {ComplaintStatus.AWAITING_REVIEW, ComplaintStatus.UNDER_REVIEW}
+            ]
+            workload = (
+                await self.load_workload(complaints=complaints) if open_candidates else None
+            )
+            active = []
+            for comp in open_candidates:
+                if dept_norm is not None:
+                    c_dept, _, _, _, _, _ = await self._resolve_department_and_sla(
+                        comp,
+                        explicit_department=comp.assigned_department_code,
+                        workload=workload,
+                    )
+                    if not c_dept or c_dept.lower() != dept_norm:
+                        continue
+                active.append(comp)
+                if len(active) >= limit:
+                    break
+            risk_dist: dict[str, int] = {r.value: 0 for r in RiskLevel}
+            overdue_cnt = 0
+            approaching_cnt = 0
+            likely_breach_cnt = 0
+            insufficient_cnt = 0
+            items: list[SLAAnalyticsItem] = []
 
-        workload = await self.load_workload() if active else None
-        for comp in active:
-            pred = await self.predict_for_complaint(
-                comp.complaint_id,
-                actor_id=actor_id,
-                persist=False,
-                workload=workload,
-            )
-            sla_days = pred.sla_target_days or float(self._settings.prediction_default_sla_days)
-            elapsed = max(
-                0.0, (_ensure_utc(now) - _ensure_utc(comp.created_at)).total_seconds() / 86400.0
-            )
-            hours_left = round((sla_days - elapsed) * 24.0, 2)
-            approaching = (not pred.is_already_overdue) and (
-                0.0 <= hours_left <= float(self._settings.prediction_approaching_sla_hours)
-            )
-            if pred.is_already_overdue:
-                overdue_cnt += 1
-            if approaching:
-                approaching_cnt += 1
-            if pred.risk_level in {RiskLevel.HIGH, RiskLevel.CRITICAL}:
-                likely_breach_cnt += 1
-            if pred.prediction_status == PredictionStatus.INSUFFICIENT_DATA:
-                insufficient_cnt += 1
-            risk_dist[pred.risk_level.value] = risk_dist.get(pred.risk_level.value, 0) + 1
-            items.append(
-                SLAAnalyticsItem(
-                    complaint_id=comp.complaint_id,
-                    category_code=comp.category_code,
-                    status=comp.status,
-                    urgency=comp.urgency,
-                    sla_target_days=sla_days,
-                    elapsed_days=round(elapsed, 2),
-                    hours_remaining=hours_left,
-                    is_already_overdue=pred.is_already_overdue,
-                    is_approaching_deadline=approaching,
-                    prediction=pred,
+            for comp in active:
+                pred = await self.predict_for_complaint(
+                    comp.complaint_id,
+                    actor_id=actor_id,
+                    persist=False,
+                    workload=workload,
+                    complaint=comp,
                 )
-            )
+                sla_days = pred.sla_target_days or float(self._settings.prediction_default_sla_days)
+                elapsed = max(
+                    0.0,
+                    (_ensure_utc(now) - _ensure_utc(comp.created_at)).total_seconds() / 86400.0,
+                )
+                hours_left = round((sla_days - elapsed) * 24.0, 2)
+                approaching = (not pred.is_already_overdue) and (
+                    0.0 <= hours_left <= float(self._settings.prediction_approaching_sla_hours)
+                )
+                if pred.is_already_overdue:
+                    overdue_cnt += 1
+                if approaching:
+                    approaching_cnt += 1
+                if pred.risk_level in {RiskLevel.HIGH, RiskLevel.CRITICAL}:
+                    likely_breach_cnt += 1
+                if pred.prediction_status == PredictionStatus.INSUFFICIENT_DATA:
+                    insufficient_cnt += 1
+                risk_dist[pred.risk_level.value] = risk_dist.get(pred.risk_level.value, 0) + 1
+                items.append(
+                    SLAAnalyticsItem(
+                        complaint_id=comp.complaint_id,
+                        category_code=comp.category_code,
+                        status=comp.status,
+                        urgency=comp.urgency,
+                        sla_target_days=sla_days,
+                        elapsed_days=round(elapsed, 2),
+                        hours_remaining=hours_left,
+                        is_already_overdue=pred.is_already_overdue,
+                        is_approaching_deadline=approaching,
+                        prediction=pred,
+                    )
+                )
 
         items.sort(
             key=lambda x: (
@@ -672,36 +778,78 @@ class SLAPredictionService:
     ) -> ModelDriftReport:
         """Compare recent logged predictions' feature snapshots against training baseline."""
         bundle = self._registry.load_active_bundle()
-        recent_preds = await self._pred_repo.list_recent_predictions(limit=250)
-        dept_norm = department_code.strip().lower() if department_code else None
-        if dept_norm is not None:
-            comp_by_id = {
-                c.complaint_id: c for c in await self._pred_repo.list_all_complaints(limit=500)
-            }
-            filtered_preds: list[SLAPredictionRecord] = []
-            dept_cache: dict[str, str | None] = {}
-            for pred in recent_preds:
-                if pred.complaint_id not in dept_cache:
-                    comp = comp_by_id.get(pred.complaint_id)
-                    if comp is None:
-                        comp = await self._complaint_repo.get_by_id(pred.complaint_id)
-                    if comp is not None:
-                        c_dept, _, _, _, _, _ = await self._resolve_department_and_sla(
-                            comp, explicit_department=comp.assigned_department_code
-                        )
-                        dept_cache[pred.complaint_id] = c_dept.lower() if c_dept else None
-                    else:
-                        p_ctx = await self._pred_repo.get_complaint_policy_context(
-                            pred.complaint_id
-                        )
-                        dept_cache[pred.complaint_id] = (
-                            p_ctx.department_code.lower()
-                            if p_ctx and p_ctx.department_code
-                            else None
-                        )
-                if dept_cache.get(pred.complaint_id) == dept_norm:
-                    filtered_preds.append(pred)
-            recent_preds = tuple(filtered_preds)
+        async with self._tx.read_session():
+            recent_preds = await self._pred_repo.list_recent_predictions(limit=250)
+            dept_norm = department_code.strip().lower() if department_code else None
+            if dept_norm is not None:
+                comp_by_id = {
+                    c.complaint_id: c
+                    for c in await self._pred_repo.list_all_complaints(limit=500)
+                }
+                batch_ctx_fn = getattr(self._pred_repo, "list_complaint_policy_contexts", None)
+                missing_ids = [
+                    p.complaint_id for p in recent_preds if p.complaint_id not in comp_by_id
+                ]
+                all_ids = list({p.complaint_id for p in recent_preds})
+                policy_ctx_map: dict[str, ComplaintPolicyContext] = (
+                    await batch_ctx_fn(all_ids) if batch_ctx_fn and all_ids else {}
+                )
+                cat_map: dict[tuple[str, str | None], GrievanceCategoryRecord] = {}
+                dept_map: dict[UUID, str] = {}
+                if self._master_repo is not None:
+                    cats = await self._master_repo.list_grievance_categories(
+                        active_only=True, limit=500
+                    )
+                    for cr in cats:
+                        cat_map[(cr.category_code.lower(), cr.subcategory_code)] = cr
+                        if cr.subcategory_code is None:
+                            cat_map[(cr.category_code.lower(), None)] = cr
+                    list_all_maps = getattr(self._master_repo, "list_all_category_mappings", None)
+                    if list_all_maps is not None:
+                        for m_rec, d_rec in await list_all_maps(active_only=True):
+                            if m_rec.category_id not in dept_map:
+                                dept_map[m_rec.category_id] = d_rec.department_code
+                workload_ctx = SLAWorkload(
+                    historical_cases=(),
+                    complaints=tuple(comp_by_id.values()),
+                    incident_counts={},
+                    policy_contexts=policy_ctx_map,
+                    complaints_by_id=comp_by_id,
+                    category_records=cat_map,
+                    category_primary_dept=dept_map,
+                )
+                filtered_preds: list[SLAPredictionRecord] = []
+                dept_cache: dict[str, str | None] = {}
+                for pred in recent_preds:
+                    if pred.complaint_id not in dept_cache:
+                        comp = comp_by_id.get(pred.complaint_id)
+                        if comp is None:
+                            comp = await self._complaint_repo.get_by_id(pred.complaint_id)
+                        if comp is not None:
+                            c_dept, _, _, _, _, _ = await self._resolve_department_and_sla(
+                                comp,
+                                explicit_department=comp.assigned_department_code,
+                                workload=workload_ctx,
+                            )
+                            dept_cache[pred.complaint_id] = c_dept.lower() if c_dept else None
+                        else:
+                            p_ctx = policy_ctx_map.get(pred.complaint_id)
+                            if (
+                                p_ctx is None
+                                and pred.complaint_id in missing_ids
+                                and not batch_ctx_fn
+                            ):
+                                p_ctx = await self._pred_repo.get_complaint_policy_context(
+                                    pred.complaint_id
+                                )
+                            dept_cache[pred.complaint_id] = (
+                                p_ctx.department_code.lower()
+                                if p_ctx and p_ctx.department_code
+                                else None
+                            )
+                    if dept_cache.get(pred.complaint_id) == dept_norm:
+                        filtered_preds.append(pred)
+                recent_preds = tuple(filtered_preds)
         recent_obs: dict[str, list[float]] = {
             feat: [] for feat in bundle.baseline_numeric_distributions
         }

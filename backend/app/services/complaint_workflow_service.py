@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from app.core.errors import AuthorizationError, ConflictError, NotFoundError, ValidationAppError
@@ -21,6 +21,7 @@ from app.interfaces.historical import HistoricalRepository
 from app.interfaces.master_data import MasterDataRepository
 from app.interfaces.phase8 import CommunicationRepository
 from app.interfaces.policy import PolicyRepository
+from app.interfaces.prediction import ComplaintPolicyContext
 from app.models.audit import AuditEntry
 from app.models.complaint import ComplaintRecord
 from app.models.enums import (
@@ -121,6 +122,30 @@ def _has_valid_citizen_confirmation(record: ComplaintRecord) -> bool:
         record.last_disputed_at is not None
         and record.citizen_resolution_confirmed_at < record.last_disputed_at
     )
+
+
+def _policy_contexts_from_decisions(
+    decisions_by_cid: dict[str, tuple[PolicyDecision, ...]],
+) -> dict[str, ComplaintPolicyContext]:
+    out: dict[str, ComplaintPolicyContext] = {}
+    for cid, decs in decisions_by_cid.items():
+        if not decs:
+            continue
+        latest = decs[0]
+        intake = decs[-1]
+        out[cid] = ComplaintPolicyContext(
+            sla_days=latest.sla_days,
+            department_code=(
+                intake.selected_department.department_code
+                if intake.selected_department is not None
+                else None
+            ),
+            jurisdiction=latest.jurisdiction,
+            taluka=latest.taluka,
+            sensitive=latest.sensitive,
+            requires_human_review=latest.requires_human_review,
+        )
+    return out
 
 
 class ComplaintWorkflowService:
@@ -266,98 +291,118 @@ class ComplaintWorkflowService:
             if actor.role in {Role.OFFICER, Role.SUPERVISOR} and actor.department_code
             else None
         )
-        records: list[ComplaintRecord] = []
-        decisions_by_cid: dict[str, tuple[PolicyDecision, ...]] = {}
-        async for rec, decs in self._scan_with_decisions(routed_department_code=scoped_dept):
-            records.append(rec)
-            decisions_by_cid[rec.complaint_id] = decs
-        open_statuses = {
-            ComplaintStatus.AWAITING_REVIEW,
-            ComplaintStatus.UNDER_REVIEW,
-            ComplaintStatus.CLARIFICATION_REQUESTED,
-            ComplaintStatus.RESOLUTION_PROPOSED,
-            ComplaintStatus.REOPENED,
-        }
-        resolved_statuses = {ComplaintStatus.RESOLVED, ComplaintStatus.CLOSED}
+        async with self._tx.read_session():
+            records: list[ComplaintRecord] = []
+            decisions_by_cid: dict[str, tuple[PolicyDecision, ...]] = {}
+            async for rec, decs in self._scan_with_decisions(routed_department_code=scoped_dept):
+                records.append(rec)
+                decisions_by_cid[rec.complaint_id] = decs
+            open_statuses = {
+                ComplaintStatus.AWAITING_REVIEW,
+                ComplaintStatus.UNDER_REVIEW,
+                ComplaintStatus.CLARIFICATION_REQUESTED,
+                ComplaintStatus.RESOLUTION_PROPOSED,
+                ComplaintStatus.REOPENED,
+            }
+            resolved_statuses = {ComplaintStatus.RESOLVED, ComplaintStatus.CLOSED}
 
-        total = len(records)
-        open_count = sum(1 for r in records if r.status in open_statuses)
-        pending_count = sum(
-            1
-            for r in records
-            if r.status
-            in {ComplaintStatus.AWAITING_REVIEW, ComplaintStatus.CLARIFICATION_REQUESTED}
-        )
-        resolved_count = sum(1 for r in records if r.status in resolved_statuses)
-        reopened_count = sum(1 for r in records if r.status == ComplaintStatus.REOPENED)
+            total = len(records)
+            open_count = sum(1 for r in records if r.status in open_statuses)
+            pending_count = sum(
+                1
+                for r in records
+                if r.status
+                in {ComplaintStatus.AWAITING_REVIEW, ComplaintStatus.CLARIFICATION_REQUESTED}
+            )
+            resolved_count = sum(1 for r in records if r.status in resolved_statuses)
+            reopened_count = sum(1 for r in records if r.status == ComplaintStatus.REOPENED)
 
-        awaiting_human_review = 0
-        for rec in records:
-            if rec.status in open_statuses and any(
-                d.requires_human_review for d in decisions_by_cid[rec.complaint_id]
-            ):
-                awaiting_human_review += 1
+            awaiting_human_review = 0
+            for rec in records:
+                if rec.status in open_statuses and any(
+                    d.requires_human_review for d in decisions_by_cid[rec.complaint_id]
+                ):
+                    awaiting_human_review += 1
 
-        overdue_count = 0
-        high_risk_count = 0
-        if self._sla_service is not None:
-            try:
-                if scoped_dept is None:
-                    sla_overview = await self._sla_service.get_sla_analytics_overview(
-                        actor_id=actor.actor_id,
-                        limit=200,
+            overdue_count = 0
+            high_risk_count = 0
+            if self._sla_service is not None:
+                try:
+                    sla_target_statuses = (
+                        {ComplaintStatus.AWAITING_REVIEW, ComplaintStatus.UNDER_REVIEW}
+                        if scoped_dept is None
+                        else open_statuses
                     )
-                    overdue_count = sla_overview.already_overdue_count
-                    high_risk_count = sla_overview.risk_distribution.get(
-                        "high", 0
-                    ) + sla_overview.risk_distribution.get("critical", 0)
-                else:
-                    workload = await self._sla_service.load_workload()
-                    for rec in records:
-                        if rec.status in open_statuses:
+                    open_for_sla = [r for r in records if r.status in sla_target_statuses]
+                    if open_for_sla:
+                        workload = await self._sla_service.load_workload(
+                            complaints=records,
+                            policy_contexts=_policy_contexts_from_decisions(decisions_by_cid),
+                        )
+                        cap = 200 if scoped_dept is None else len(open_for_sla)
+                        for rec in open_for_sla[:cap]:
                             pred = await self._sla_service.predict_for_complaint(
                                 rec.complaint_id,
                                 actor_id=actor.actor_id,
                                 persist=False,
                                 workload=workload,
+                                complaint=rec,
                             )
                             if pred.is_already_overdue:
                                 overdue_count += 1
                             if pred.risk_level in {RiskLevel.HIGH, RiskLevel.CRITICAL}:
                                 high_risk_count += 1
-            except Exception:
-                overdue_count = 0
-                high_risk_count = 0
+                except Exception:
+                    overdue_count = 0
+                    high_risk_count = 0
 
-        active_incidents = 0
-        if self._incident_service is not None:
-            inc_list = await self._incident_service.list_incidents(limit=200, offset=0)
-            if scoped_dept is None:
-                active_incidents = sum(
-                    1 for item in inc_list.items if item.status.value in {"open", "monitoring"}
+            active_incidents = 0
+            if self._incident_service is not None:
+                inc_list = await self._incident_service.list_incidents(limit=200, offset=0)
+                if scoped_dept is None:
+                    active_incidents = sum(
+                        1 for item in inc_list.items if item.status.value in {"open", "monitoring"}
+                    )
+                else:
+                    scoped_ids = [r.complaint_id for r in records]
+                    open_inc_ids = {
+                        item.incident_id
+                        for item in inc_list.items
+                        if item.status.value in {"open", "monitoring"}
+                    }
+                    if open_inc_ids and scoped_ids:
+                        inc_by_comp = await self._list_incidents_for_complaints(scoped_ids)
+                        matched_incs = {
+                            inc.incident_id
+                            for inc_tuple in inc_by_comp.values()
+                            for inc in inc_tuple
+                            if inc.incident_id in open_inc_ids
+                        }
+                        active_incidents = len(matched_incs)
+
+            pending_recs = 0
+            if self._prioritization_service is not None:
+                pred_repo = getattr(self._prioritization_service, "_pred_repo", None)
+                count_fn = (
+                    getattr(pred_repo, "count_pending_recommendations", None)
+                    if pred_repo is not None
+                    else None
                 )
-            else:
-                scoped_ids = {r.complaint_id for r in records}
-                for item in inc_list.items:
-                    if item.status.value in {"open", "monitoring"} and self._historical_repo:
-                        links = await self._historical_repo.list_incident_complaints(
-                            item.incident_id
+                if count_fn is not None:
+                    pending_recs = await count_fn(department_code=scoped_dept)
+                else:
+                    recs = await self._prioritization_service.list_recommendations(
+                        limit=200, offset=0
+                    )
+                    pending_recs = sum(
+                        1
+                        for r in recs
+                        if r.status.value == "pending_review"
+                        and (
+                            scoped_dept is None
+                            or (r.department_code and r.department_code.lower() == scoped_dept)
                         )
-                        if any(comp.complaint_id in scoped_ids for _, comp in links):
-                            active_incidents += 1
-
-        pending_recs = 0
-        if self._prioritization_service is not None:
-            recs = await self._prioritization_service.list_recommendations(limit=200, offset=0)
-            pending_recs = sum(
-                1
-                for r in recs
-                if r.status.value == "pending_review"
-                and (
-                    scoped_dept is None
-                    or (r.department_code and r.department_code.lower() == scoped_dept)
-                )
-            )
+                    )
 
         return OfficerDashboardSummary(
             total_complaints=total,
@@ -377,6 +422,16 @@ class ComplaintWorkflowService:
         if self._historical_repo is None:
             return ()
         return tuple(await self._historical_repo.list_incidents_for_complaint(complaint_id))
+
+    async def _list_incidents_for_complaints(
+        self, complaint_ids: list[str]
+    ) -> dict[str, tuple[Any, ...]]:
+        if self._historical_repo is None or not complaint_ids:
+            return {}
+        batch_fn = getattr(self._historical_repo, "list_incidents_for_complaints", None)
+        if batch_fn is not None:
+            return cast(dict[str, tuple[Any, ...]], await batch_fn(complaint_ids))
+        return {cid: await self._list_incidents_for_complaint(cid) for cid in complaint_ids}
 
     async def list_staff_complaints(
         self,
@@ -415,77 +470,117 @@ class ComplaintWorkflowService:
         norm_sla = sla_state.strip().lower() if sla_state else None
 
         items: list[StaffComplaintSummaryItem] = []
-        workload: SLAWorkload | None = None
-        matched = 0
-        async for rec, decs in self._scan_with_decisions(
-            search=search,
-            category_code=category_code,
-            routed_department_code=required_dept,
-            urgency=urg_filter,
-            status=status,
-            originating_channel=originating_channel,
-            created_after=created_after,
-            created_before=created_before,
-        ):
-            is_sensitive, req_human, hide_id = _is_sensitive_or_review_protected(decs)
-            if requires_human_review is not None and req_human != requires_human_review:
-                continue
+        async with self._tx.read_session():
+            candidates: list[tuple[ComplaintRecord, tuple[PolicyDecision, ...]]] = []
+            async for rec, decs in self._scan_with_decisions(
+                search=search,
+                category_code=category_code,
+                routed_department_code=required_dept,
+                urgency=urg_filter,
+                status=status,
+                originating_channel=originating_channel,
+                created_after=created_after,
+                created_before=created_before,
+            ):
+                if requires_human_review is not None:
+                    _, req_human, _ = _is_sensitive_or_review_protected(decs)
+                    if req_human != requires_human_review:
+                        continue
+                candidates.append((rec, decs))
+                # Stop early when no post-fetch filter requires scanning past offset+limit.
+                if (
+                    incident_linked is None
+                    and norm_sla is None
+                    and len(candidates) >= offset + limit
+                ):
+                    break
 
-            # Rows before the requested page only need counting, so skip the costly lookups.
-            before_page = matched < offset
-            linked: tuple[Any, ...] = ()
-            if incident_linked is not None or not before_page:
-                linked = await self._list_incidents_for_complaint(rec.complaint_id)
-            if incident_linked is not None and bool(linked) != incident_linked:
-                continue
+            if not candidates or (
+                offset >= len(candidates) and incident_linked is None and norm_sla is None
+            ):
+                return ()
 
-            sla_risk: str | None = None
-            sla_prob: float | None = None
-            overdue = False
-            if self._sla_service is not None and (norm_sla is not None or not before_page):
-                try:
-                    if workload is None:
-                        workload = await self._sla_service.load_workload()
-                    pred = await self._sla_service.predict_for_complaint(
-                        rec.complaint_id,
-                        actor_id=actor.actor_id,
-                        persist=False,
-                        workload=workload,
+            need_incidents_ids = [
+                rec.complaint_id
+                for idx, (rec, _) in enumerate(candidates)
+                if incident_linked is not None or idx >= offset
+            ]
+            incidents_map = await self._list_incidents_for_complaints(need_incidents_ids)
+
+            workload: SLAWorkload | None = None
+            if self._sla_service is not None:
+                need_sla_recs = [
+                    rec
+                    for idx, (rec, _) in enumerate(candidates)
+                    if norm_sla is not None or idx >= offset
+                ]
+                if need_sla_recs:
+                    decs_map = {
+                        rec.complaint_id: decs
+                        for idx, (rec, decs) in enumerate(candidates)
+                        if norm_sla is not None or idx >= offset
+                    }
+                    workload = await self._sla_service.load_workload(
+                        complaints=need_sla_recs,
+                        policy_contexts=_policy_contexts_from_decisions(decs_map),
                     )
-                    sla_risk = pred.risk_level.value
-                    sla_prob = pred.sla_breach_probability
-                    overdue = pred.is_already_overdue
-                except Exception:
-                    sla_risk = None
 
-            if norm_sla == "overdue" and not overdue:
-                continue
-            if norm_sla == "high_risk" and sla_risk not in {
-                RiskLevel.HIGH.value,
-                RiskLevel.CRITICAL.value,
-            }:
-                continue
+            matched = 0
+            for rec, decs in candidates:
+                is_sensitive, req_human, hide_id = _is_sensitive_or_review_protected(decs)
+                before_page = matched < offset
+                linked = incidents_map.get(rec.complaint_id, ())
+                if incident_linked is not None and bool(linked) != incident_linked:
+                    continue
 
-            matched += 1
-            if before_page:
-                continue
-            items.append(
-                StaffComplaintSummaryItem(
-                    record=rec,
-                    masked_reporter_ref=mask_identifier(rec.channel_user_ref),
-                    is_sensitive=is_sensitive,
-                    requires_human_review=req_human,
-                    requires_identity_hiding=hide_id,
-                    assigned_department_code=routed_department_code_for(rec, decs),
-                    assigned_officer_id=rec.assigned_officer_id,
-                    incident_id=str(linked[0].incident_id) if linked else None,
-                    sla_risk_level=sla_risk,
-                    sla_breach_probability=sla_prob,
-                    is_already_overdue=overdue,
+                sla_risk: str | None = None
+                sla_prob: float | None = None
+                overdue = False
+                if self._sla_service is not None and (norm_sla is not None or not before_page):
+                    try:
+                        if workload is None:
+                            workload = await self._sla_service.load_workload()
+                        pred = await self._sla_service.predict_for_complaint(
+                            rec.complaint_id,
+                            actor_id=actor.actor_id,
+                            persist=False,
+                            workload=workload,
+                            complaint=rec,
+                        )
+                        sla_risk = pred.risk_level.value
+                        sla_prob = pred.sla_breach_probability
+                        overdue = pred.is_already_overdue
+                    except Exception:
+                        sla_risk = None
+
+                if norm_sla == "overdue" and not overdue:
+                    continue
+                if norm_sla == "high_risk" and sla_risk not in {
+                    RiskLevel.HIGH.value,
+                    RiskLevel.CRITICAL.value,
+                }:
+                    continue
+
+                matched += 1
+                if before_page:
+                    continue
+                items.append(
+                    StaffComplaintSummaryItem(
+                        record=rec,
+                        masked_reporter_ref=mask_identifier(rec.channel_user_ref),
+                        is_sensitive=is_sensitive,
+                        requires_human_review=req_human,
+                        requires_identity_hiding=hide_id,
+                        assigned_department_code=routed_department_code_for(rec, decs),
+                        assigned_officer_id=rec.assigned_officer_id,
+                        incident_id=str(linked[0].incident_id) if linked else None,
+                        sla_risk_level=sla_risk,
+                        sla_breach_probability=sla_prob,
+                        is_already_overdue=overdue,
+                    )
                 )
-            )
-            if len(items) >= limit:
-                break
+                if len(items) >= limit:
+                    break
 
         return tuple(items)
 
@@ -499,64 +594,70 @@ class ComplaintWorkflowService:
         """Assemble full complaint operational context for authorized staff."""
         cleaned = complaint_id.strip().upper()
         parse_complaint_id(cleaned)
-        record = await self._complaints.get_by_id(cleaned)
-        if record is None:
-            raise NotFoundError(f"Complaint '{cleaned}' was not found.")
+        async with self._tx.read_session():
+            record = await self._complaints.get_by_id(cleaned)
+            if record is None:
+                raise NotFoundError(f"Complaint '{cleaned}' was not found.")
 
-        decs = (
-            await self._policy_repo.list_decisions_for_complaint(cleaned, limit=10_000)
-            if self._policy_repo is not None
-            else ()
-        )
-        self._enforce_staff_department_scope(actor, record, decisions=decs)
+            decs = (
+                await self._policy_repo.list_decisions_for_complaint(cleaned, limit=10_000)
+                if self._policy_repo is not None
+                else ()
+            )
+            self._enforce_staff_department_scope(actor, record, decisions=decs)
 
-        comms = tuple(await self._comms.list_for_complaint(cleaned, citizen_visible_only=False))
-        audits = tuple(await self._audit.list_entries(complaint_id=cleaned))
+            comms = tuple(await self._comms.list_for_complaint(cleaned, citizen_visible_only=False))
+            audits = tuple(await self._audit.list_entries(complaint_id=cleaned))
 
-        is_sensitive, _, _ = _is_sensitive_or_review_protected(decs)
-        sla_pred = None
-        if self._sla_service is not None:
-            try:
-                sla_pred = await self._sla_service.predict_for_complaint(
-                    cleaned,
-                    actor_id=actor.actor_id,
-                    persist=False,
+            is_sensitive, _, _ = _is_sensitive_or_review_protected(decs)
+            sla_pred = None
+            if self._sla_service is not None:
+                try:
+                    workload = await self._sla_service.load_workload()
+                    sla_pred = await self._sla_service.predict_for_complaint(
+                        cleaned,
+                        actor_id=actor.actor_id,
+                        persist=False,
+                        workload=workload,
+                        complaint=record,
+                    )
+                except Exception:
+                    sla_pred = None
+
+            hist_evidence = None
+            if include_rag and self._retrieval_service is not None:
+                try:
+                    hist_evidence = await self._retrieval_service.retrieve_evidence(
+                        query_text=record.description,
+                        actor_id=actor.actor_id,
+                        caller_department_code=(
+                            actor.department_code
+                            if actor.role in {Role.OFFICER, Role.SUPERVISOR}
+                            else None
+                        ),
+                        category_code=record.category_code,
+                        locality=record.location,
+                        sensitive_mode=is_sensitive,
+                        complaint_id=cleaned,
+                    )
+                except Exception:
+                    hist_evidence = None
+
+            related = None
+            if self._duplicate_service is not None:
+                try:
+                    related = await self._duplicate_service.get_related_candidates(cleaned)
+                except Exception:
+                    related = None
+
+            incidents = await self._list_incidents_for_complaint(cleaned)
+
+            recs: tuple[Any, ...] = ()
+            if self._prioritization_service is not None:
+                all_recs = await self._prioritization_service.list_recommendations(
+                    limit=200, offset=0
                 )
-            except Exception:
-                sla_pred = None
-
-        hist_evidence = None
-        if include_rag and self._retrieval_service is not None:
-            try:
-                hist_evidence = await self._retrieval_service.retrieve_evidence(
-                    query_text=record.description,
-                    actor_id=actor.actor_id,
-                    caller_department_code=(
-                        actor.department_code
-                        if actor.role in {Role.OFFICER, Role.SUPERVISOR}
-                        else None
-                    ),
-                    category_code=record.category_code,
-                    locality=record.location,
-                    sensitive_mode=is_sensitive,
-                    complaint_id=cleaned,
-                )
-            except Exception:
-                hist_evidence = None
-
-        related = None
-        if self._duplicate_service is not None:
-            try:
-                related = await self._duplicate_service.get_related_candidates(cleaned)
-            except Exception:
-                related = None
-
-        incidents = await self._list_incidents_for_complaint(cleaned)
-
-        recs: tuple[Any, ...] = ()
-        if self._prioritization_service is not None:
-            all_recs = await self._prioritization_service.list_recommendations(limit=200, offset=0)
-            recs = tuple(r for r in all_recs if r.complaint_id == cleaned)
+                recs = tuple(r for r in all_recs if r.complaint_id == cleaned)
 
         return StaffComplaintDetail(
             record=record,
@@ -637,21 +738,7 @@ class ComplaintWorkflowService:
                 )
             )
 
-        if self._notifications is not None:
-            await self._notifications.notify_event(
-                event_type=NotificationEventType.COMPLAINT_ASSIGNED,
-                recipient_user_ref=updated.channel_user_ref,
-                originating_channel=updated.originating_channel,
-                complaint_id=updated.complaint_id,
-                category_code=updated.category_code,
-                language=updated.language,
-                status_label=updated.status.value,
-                department_code=dept_norm,
-                idempotency_prefix=(
-                    f"assign:{updated.complaint_id}:{dept_norm}:{int(now.timestamp() * 1_000_000)}"
-                ),
-                request_id=request_id,
-            )
+        is_sensitive_any = any(d.sensitive for d in decs)
         if self._realtime is not None:
             await self._realtime.publish(
                 event_type="complaint.assigned",
@@ -666,6 +753,22 @@ class ComplaintWorkflowService:
                     "officer_id": updated.assigned_officer_id,
                     "status": updated.status.value,
                 },
+            )
+        if self._notifications is not None:
+            await self._notifications.notify_event(
+                event_type=NotificationEventType.COMPLAINT_ASSIGNED,
+                recipient_user_ref=updated.channel_user_ref,
+                originating_channel=updated.originating_channel,
+                complaint_id=updated.complaint_id,
+                category_code=updated.category_code,
+                language=updated.language,
+                status_label=updated.status.value,
+                department_code=dept_norm,
+                known_sensitive=is_sensitive_any,
+                idempotency_prefix=(
+                    f"assign:{updated.complaint_id}:{dept_norm}:{int(now.timestamp() * 1_000_000)}"
+                ),
+                request_id=request_id,
             )
         return updated
 
@@ -778,21 +881,6 @@ class ComplaintWorkflowService:
                 )
             )
 
-        if self._notifications is not None:
-            await self._notifications.notify_event(
-                event_type=NotificationEventType.STATUS_CHANGED,
-                recipient_user_ref=updated.channel_user_ref,
-                originating_channel=updated.originating_channel,
-                complaint_id=updated.complaint_id,
-                category_code=updated.category_code,
-                language=updated.language,
-                status_label=updated.status.value,
-                idempotency_prefix=(
-                    f"stat:{updated.complaint_id}:{updated.status.value}:"
-                    f"{int(now.timestamp() * 1_000_000)}"
-                ),
-                request_id=request_id,
-            )
         if self._realtime is not None:
             await self._realtime.publish(
                 event_type="complaint.status_changed",
@@ -806,6 +894,22 @@ class ComplaintWorkflowService:
                     "status": updated.status.value,
                     "department_code": effective_dept,
                 },
+            )
+        if self._notifications is not None:
+            await self._notifications.notify_event(
+                event_type=NotificationEventType.STATUS_CHANGED,
+                recipient_user_ref=updated.channel_user_ref,
+                originating_channel=updated.originating_channel,
+                complaint_id=updated.complaint_id,
+                category_code=updated.category_code,
+                language=updated.language,
+                status_label=updated.status.value,
+                known_sensitive=is_sensitive,
+                idempotency_prefix=(
+                    f"stat:{updated.complaint_id}:{updated.status.value}:"
+                    f"{int(now.timestamp() * 1_000_000)}"
+                ),
+                request_id=request_id,
             )
         return updated
 

@@ -178,6 +178,10 @@ export interface CitizenComplaintDetail {
   dispute_count: number;
   last_disputed_at: string | null;
   last_dispute_reason: string | null;
+  assigned_department_code?: string | null;
+  assigned_department_name?: string | null;
+  sla_hours?: number | null;
+  sla_due_at?: string | null;
   created_at: string;
   updated_at: string;
   updates: ComplaintCommunication[];
@@ -683,4 +687,124 @@ export interface ExecutionDetailResponse {
   human_review_required: boolean | null;
   started_at: string;
   completed_at: string | null;
+}
+
+export interface WebChatDraft {
+  language: Language;
+  category_code: string | null;
+  category_label: string | null;
+  description: string | null;
+  location: string | null;
+  urgency: UrgencyLevel;
+  ai_summary: string | null;
+  ai_decision_id: string | null;
+  requires_human_review: boolean | null;
+  identity_hiding: boolean | null;
+  missing_fields: string[];
+}
+
+export interface WebChatResponse {
+  session_id: string;
+  state: string;
+  reply: string;
+  language: Language;
+  requires_confirmation: boolean;
+  draft: WebChatDraft | null;
+  complaint_id: string | null;
+  complaint_status: string | null;
+  assigned_department_code: string | null;
+}
+
+export interface SpeechTranscriptionResult {
+  transcript: string;
+  detected_language: Language | null;
+  provider_name: string;
+  is_mock: boolean;
+  duration_seconds: number | null;
+}
+
+export interface WorkOrderItem {
+  work_order_id: string;
+  work_order_ref: string;
+  complaint_id: string;
+  department_code: string;
+  assigned_officer_id: string | null;
+  title: string;
+  instructions: string;
+  status: string;
+  priority: string;
+  created_by: string;
+  is_mock_dispatch: boolean;
+  dispatched_at: string | null;
+  created_at: string;
+}
+
+export interface WebhookDeliveryItem {
+  delivery_id: string;
+  complaint_id: string;
+  department_code: string;
+  event_type: string;
+  endpoint_url: string;
+  delivery_status: string;
+  attempt_count: number;
+  http_status: number | null;
+  error_code: string | null;
+  payload: Record<string, unknown>;
+  created_at: string;
+  delivered_at: string | null;
+}
+
+export interface AIResolutionDraft {
+  complaint_id: string;
+  is_ai_generated: boolean;
+  model: string;
+  confidence: number;
+  proposed_summary: string;
+  recommended_steps: string[];
+  precedent_refs: string[];
+  requires_supervisor_closure: boolean;
+  disclaimer: string;
+}
+
+export interface PriorityBreakdownResponse {
+  complaint_id: string;
+  sentiment_label: string | null;
+  sentiment_confidence: number | null;
+  breakdown: {
+    priority_score: number;
+    urgency_score: number;
+    severity_score: number;
+    sentiment_score: number;
+    affected_population_score: number;
+    estimated_affected_people: number;
+    explanation: string;
+  };
+}
+
+export interface PublicComplaintTraceResponse {
+  complaint_id: string;
+  status: string;
+  category_code: string;
+  category_label: string;
+  assigned_department_code: string | null;
+  created_at: string;
+  updated_at: string;
+  redacted_for_privacy: boolean;
+  policy_summary: {
+    is_sensitive: boolean;
+    identity_hiding_required: boolean;
+    requires_human_review: boolean;
+    route_type: string;
+    reason: string | null;
+    policy_version: string | null;
+  } | null;
+  ai_audit_events: Array<{
+    actor_type: string;
+    actor_id: string;
+    action: string;
+    timestamp: string;
+    confidence: number | null;
+    reason: string | null;
+  }>;
+  executions: ExecutionSummaryItem[];
 }

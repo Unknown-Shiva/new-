@@ -6,6 +6,8 @@ import { AppShell } from "@/components/AppShell";
 import { Field, Notice } from "@/components/ui";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { loadCachedCategories } from "@/lib/masterLists";
+import { SpeechTranscriptionResult, WebChatResponse } from "@/lib/types";
 
 type FormLanguage = "en" | "hi" | "mr";
 
@@ -66,14 +68,26 @@ export default function CitizenSubmitGrievancePage() {
   const [created, setCreated] = useState<ComplaintCreatedResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [intakeMode, setIntakeMode] = useState<"form" | "chat">("chat");
+  const [chatSessionId] = useState(() => `webchat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const [chatInput, setChatInput] = useState("");
+  const [chatMessages, setChatMessages] = useState<Array<{ role: "citizen" | "assistant"; text: string }>>([
+    {
+      role: "assistant",
+      text: "Namaskar! Describe your civic grievance in English, Hindi, or Marathi, or upload a voice note.",
+    },
+  ]);
+  const [chatState, setChatState] = useState<WebChatResponse | null>(null);
+  const [transcribing, setTranscribing] = useState(false);
+  const voiceInputRef = useRef<HTMLInputElement | null>(null);
 
   const token = session?.accessToken;
   useEffect(() => {
     if (!token) return;
     let active = true;
-    apiFetch<{ items: CategoryOption[] }>("/categories?limit=200", { token, onUnauthorized: logout })
-      .then((res) => {
-        if (active) setCategories(res.items);
+    loadCachedCategories(token)
+      .then((items) => {
+        if (active) setCategories(items as unknown as CategoryOption[]);
       })
       .catch((err: unknown) => {
         if (active) {
@@ -83,12 +97,75 @@ export default function CitizenSubmitGrievancePage() {
     return () => {
       active = false;
     };
-  }, [token, logout]);
+  }, [token]);
 
   const selectedCategory = categories.find((c) => c.category_code === categoryCode);
   const suggestedCategory = categories.find(
     (c) => c.category_code === aiDraft?.suggested_category_code,
   );
+
+  const handleVoiceUpload = async (file: File, target: "form" | "chat") => {
+    setTranscribing(true);
+    setError(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("language_hint", language);
+      const res = await apiFetch<SpeechTranscriptionResult>("/intake/voice/transcribe", {
+        method: "POST",
+        body: formData,
+      });
+      if (target === "chat") {
+        setChatInput(res.transcript);
+      } else {
+        setDescription((prev) => (prev.trim() ? `${prev.trim()}\n${res.transcript}` : res.transcript));
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not transcribe voice note.");
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const sendChatAction = async (action: "message" | "confirm" | "reset") => {
+    if (busy) return;
+    const msg = chatInput.trim();
+    if (action === "message" && !msg) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (action === "message") {
+        setChatMessages((prev) => [...prev, { role: "citizen", text: msg }]);
+        setChatInput("");
+      }
+      const res = await apiFetch<WebChatResponse>("/intake/web/chat", {
+        method: "POST",
+        body: {
+          session_id: chatSessionId,
+          action,
+          message: action === "message" ? msg : undefined,
+          language,
+        },
+      });
+      setChatState(res);
+      if (action === "reset") {
+        setChatMessages([{ role: "assistant", text: res.reply }]);
+      } else {
+        setChatMessages((prev) => [...prev, { role: "assistant", text: res.reply }]);
+      }
+      if (res.complaint_id) {
+        setCreated({
+          complaint_id: res.complaint_id,
+          status: res.complaint_status ?? "awaiting_review",
+          category_label: res.draft?.category_label ?? "Civic Grievance",
+        });
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Chat intake request failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const runAiAssist = async () => {
     if (!session?.accessToken || description.trim().length < 10) {
@@ -233,6 +310,130 @@ export default function CitizenSubmitGrievancePage() {
     >
       {error && <Notice tone="error">{error}</Notice>}
 
+      <div className="mb-6 flex flex-wrap gap-3">
+        <button
+          type="button"
+          onClick={() => setIntakeMode("chat")}
+          className={`btn ${intakeMode === "chat" ? "btn-primary" : "btn-ghost"}`}
+        >
+          Guided Chat &amp; Voice
+        </button>
+        <button
+          type="button"
+          onClick={() => setIntakeMode("form")}
+          className={`btn ${intakeMode === "form" ? "btn-primary" : "btn-ghost"}`}
+        >
+          Structured Form
+        </button>
+        <input
+          ref={voiceInputRef}
+          type="file"
+          accept="audio/*,.ogg,.mp3,.wav,.m4a,.webm"
+          className="sr-only"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleVoiceUpload(f, intakeMode);
+            e.target.value = "";
+          }}
+        />
+      </div>
+
+      {intakeMode === "chat" ? (
+        <div className="max-w-[760px] space-y-5 rounded-[4px] border border-brand-100 bg-white p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-2">
+              {LANGUAGES.map(([code, label]) => (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => setLanguage(code)}
+                  className={`rounded px-3 py-1.5 text-[15px] font-medium ${
+                    language === code ? "bg-brand text-white" : "bg-brand-50 text-ink"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void sendChatAction("reset")}
+              className="text-[14px] font-medium text-iron hover:text-ink"
+            >
+              Start over
+            </button>
+          </div>
+
+          <div className="max-h-[380px] space-y-3 overflow-y-auto rounded bg-brand-50/40 p-4">
+            {chatMessages.map((m, i) => (
+              <div
+                key={i}
+                className={`rounded p-3.5 text-[16px] leading-6 whitespace-pre-wrap ${
+                  m.role === "citizen"
+                    ? "ml-8 bg-brand text-white"
+                    : "mr-8 border border-brand-100 bg-white text-ink"
+                }`}
+              >
+                {m.text}
+              </div>
+            ))}
+          </div>
+
+          {chatState?.requires_confirmation && chatState.draft && (
+            <div className="rounded border border-brand-200 bg-brand-50 p-4 text-[16px]">
+              <p className="font-bold">Structured Draft Ready</p>
+              <p className="mt-1 text-[15px] text-iron">
+                Category: {chatState.draft.category_label || chatState.draft.category_code} ·
+                Location: {chatState.draft.location || "Nanded"} · Urgency:{" "}
+                {chatState.draft.urgency}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void sendChatAction("confirm")}
+                  className="btn btn-primary"
+                >
+                  {busy ? "Submitting…" : "Confirm & Submit Grievance"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-3">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void sendChatAction("message");
+                }
+              }}
+              placeholder="Describe your issue (location, what happened)…"
+              className="input flex-1 text-[16px]"
+            />
+            <button
+              type="button"
+              disabled={transcribing}
+              onClick={() => voiceInputRef.current?.click()}
+              className="btn btn-ghost"
+            >
+              {transcribing ? "Transcribing…" : "Upload Voice"}
+            </button>
+            <button
+              type="button"
+              disabled={busy || !chatInput.trim()}
+              onClick={() => void sendChatAction("message")}
+              className="btn btn-primary"
+            >
+              Send
+            </button>
+          </div>
+        </div>
+      ) : (
       <div className="grid gap-x-20 gap-y-12 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
         <form onSubmit={handleSubmit} className="max-w-[760px] text-[18px]">
           {reviewStep ? (
@@ -296,6 +497,14 @@ export default function CitizenSubmitGrievancePage() {
                     className="btn btn-ghost"
                   >
                     {busy ? "Reading" : "Suggest the type for me"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={transcribing}
+                    onClick={() => voiceInputRef.current?.click()}
+                    className="btn btn-ghost"
+                  >
+                    {transcribing ? "Transcribing…" : "Upload voice note"}
                   </button>
                   <span className="text-[16px] text-iron">AI reads your words. You decide.</span>
                 </div>
@@ -415,6 +624,7 @@ export default function CitizenSubmitGrievancePage() {
           </div>
         </aside>
       </div>
+      )}
     </AppShell>
   );
 }

@@ -98,7 +98,7 @@ class PostgreSQLPolicyRepository:
         self._db = db_manager
 
     async def get_active_policy_version(self) -> PolicyVersionRecord:
-        """Return currently active policy configuration row."""
+        """Return active policy configuration row (uncached so fail-closed checks hold)."""
         stmt = (
             select(policy_versions_table)
             .where(policy_versions_table.c.is_active.is_(True))

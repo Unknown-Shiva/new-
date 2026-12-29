@@ -6,9 +6,27 @@ import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Protocol
 
-from app.models.historical import HistoricalCaseRecord, ResolutionStatus
+from app.models.historical import ResolutionStatus
 from app.models.prediction import FEATURE_SCHEMA_VERSION, FeatureVectorSnapshot
+
+
+class HistoricalFeatureRow(Protocol):
+    """Minimal point-in-time historical case attributes needed by SLA feature extraction."""
+
+    @property
+    def category_code(self) -> str: ...
+    @property
+    def department_code(self) -> str | None: ...
+    @property
+    def locality(self) -> str | None: ...
+    @property
+    def reported_at(self) -> datetime: ...
+    @property
+    def resolved_at(self) -> datetime | None: ...
+    @property
+    def resolution_status(self) -> ResolutionStatus: ...
 
 # Default category SLA targets used only when master-data SLA mappings are absent.
 CATEGORY_DEFAULT_SLA_DAYS: dict[str, float] = {
@@ -74,7 +92,7 @@ class ObservationInput:
     incident_complaint_count: int = 0
 
 
-def _historical_resolution_days(record: HistoricalCaseRecord) -> float | None:
+def _historical_resolution_days(record: HistoricalFeatureRow) -> float | None:
     if record.resolved_at is None:
         return None
     delta = (_ensure_utc(record.resolved_at) - _ensure_utc(record.reported_at)).total_seconds()
@@ -84,7 +102,7 @@ def _historical_resolution_days(record: HistoricalCaseRecord) -> float | None:
 def extract_point_in_time_features(
     target: ObservationInput,
     *,
-    historical_cases: Sequence[HistoricalCaseRecord],
+    historical_cases: Sequence[HistoricalFeatureRow],
     active_department_backlog: int = 0,
     reference_time: datetime | None = None,
     category_sla_overrides: dict[str, float] | None = None,

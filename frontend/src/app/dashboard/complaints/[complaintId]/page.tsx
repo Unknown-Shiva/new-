@@ -22,7 +22,14 @@ import {
   timeLeft,
 } from "@/lib/format";
 import { useMasterLists } from "@/lib/masterLists";
-import { ComplaintStatus, StaffComplaintDetail } from "@/lib/types";
+import {
+  AIResolutionDraft,
+  ComplaintStatus,
+  PriorityBreakdownResponse,
+  StaffComplaintDetail,
+  WebhookDeliveryItem,
+  WorkOrderItem,
+} from "@/lib/types";
 
 const FINISHED: ComplaintStatus[] = ["resolved", "closed", "rejected"];
 const WAITING: Partial<Record<ComplaintStatus, string>> = {
@@ -57,15 +64,43 @@ export default function ComplaintDetailWorkspacePage() {
   const [escalationInput, setEscalationInput] = useState("");
   const [incidentTitle, setIncidentTitle] = useState("");
   const [incidentJurisdiction, setIncidentJurisdiction] = useState("Nanded District");
+  const [priorityData, setPriorityData] = useState<PriorityBreakdownResponse | null>(null);
+  const [workOrders, setWorkOrders] = useState<WorkOrderItem[]>([]);
+  const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDeliveryItem[]>([]);
+  const [woTitle, setWoTitle] = useState("");
+  const [woInstructions, setWoInstructions] = useState("");
+  const [aiDrafting, setAiDrafting] = useState(false);
 
   const loadDetail = useCallback(async () => {
     if (!session?.accessToken || !complaintId) return;
+    const token = session.accessToken;
+    const detailPromise = apiFetch<StaffComplaintDetail>(`/staff/complaints/${complaintId}`, {
+      token,
+      onUnauthorized: logout,
+    });
+    const prioPromise = apiFetch<PriorityBreakdownResponse>(
+      `/complaints/${complaintId}/priority`,
+      { token },
+    ).catch(() => null);
+    const wosPromise = apiFetch<WorkOrderItem[]>(
+      `/staff/complaints/${complaintId}/work-orders`,
+      { token },
+    ).catch(() => []);
+    const whsPromise = apiFetch<WebhookDeliveryItem[]>(
+      `/staff/webhooks/deliveries?complaint_id=${encodeURIComponent(complaintId)}&limit=10`,
+      { token },
+    ).catch(() => []);
+
+    void prioPromise.then((prio) => {
+      if (prio) setPriorityData(prio);
+    });
+    void wosPromise.then((wos) => setWorkOrders(wos));
+    void whsPromise.then((whs) => setWebhookDeliveries(whs));
+
     try {
-      const res = await apiFetch<StaffComplaintDetail>(`/staff/complaints/${complaintId}`, {
-        token: session.accessToken,
-        onUnauthorized: logout,
-      });
+      const res = await detailPromise;
       setDetail(res);
+      setError(null);
       // Later refreshes must not overwrite what the officer is typing.
       if (!prefilled.current) {
         prefilled.current = true;
@@ -77,7 +112,11 @@ export default function ComplaintDetailWorkspacePage() {
         setOfficerInput(res.assigned_officer_id || "");
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "We could not load this complaint. Please try again.");
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : "We could not load this complaint. Please try again.",
+      );
     }
   }, [session?.accessToken, complaintId, logout]);
 
@@ -460,6 +499,30 @@ export default function ComplaintDetailWorkspacePage() {
                   <p className="text-[17px] leading-7">
                     When the work is done, tell the citizen what you fixed. They confirm it.
                   </p>
+                  <button
+                    type="button"
+                    disabled={aiDrafting || submitting}
+                    onClick={async () => {
+                      if (!session?.accessToken) return;
+                      setAiDrafting(true);
+                      setError(null);
+                      try {
+                        const draft = await apiFetch<AIResolutionDraft>(
+                          `/staff/complaints/${complaintId}/ai-resolution-draft`,
+                          { method: "POST", token: session.accessToken },
+                        );
+                        setResolutionInput(draft.proposed_summary);
+                        setFeedback(draft.disclaimer);
+                      } catch (err) {
+                        setError(err instanceof ApiError ? err.message : "Could not generate AI draft.");
+                      } finally {
+                        setAiDrafting(false);
+                      }
+                    }}
+                    className="btn mt-4 cursor-pointer rounded-[4px] border border-white/40 bg-transparent text-[15px] text-white hover:bg-white/10"
+                  >
+                    {aiDrafting ? "Drafting with AI…" : "Draft resolution with AI"}
+                  </button>
                   <label htmlFor="fix" className="mt-5 mb-1.5 block font-semibold">
                     What was fixed
                   </label>
@@ -528,8 +591,137 @@ export default function ComplaintDetailWorkspacePage() {
               )}
             </section>
 
+            {priorityData && (
+              <section className="text-[16px] leading-7">
+                <SectionTitle>Priority &amp; sentiment</SectionTitle>
+                <p className="mt-3 text-[19px] font-semibold">
+                  Score: {(priorityData.breakdown.priority_score * 100).toFixed(0)} / 100
+                  {priorityData.sentiment_label && ` · ${humanize(priorityData.sentiment_label)}`}
+                </p>
+                <p className="mt-1 text-[15px] text-iron">{priorityData.breakdown.explanation}</p>
+              </section>
+            )}
+
+            <section className="text-[16px] leading-7">
+              <SectionTitle>Work orders &amp; webhooks</SectionTitle>
+              <form
+                className="mt-3 space-y-3 rounded border border-brand-100 p-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!session?.accessToken) return;
+                  void (async () => {
+                    setSubmitting(true);
+                    setError(null);
+                    try {
+                      await apiFetch(`/staff/complaints/${complaintId}/work-orders`, {
+                        method: "POST",
+                        token: session.accessToken,
+                        body: {
+                          title: woTitle.trim(),
+                          instructions: woInstructions.trim(),
+                          priority: detail.urgency,
+                        },
+                      });
+                      setWoTitle("");
+                      setWoInstructions("");
+                      setFeedback("Work order dispatched & mock webhook recorded.");
+                      await loadDetail();
+                    } catch (err) {
+                      setError(err instanceof ApiError ? err.message : "Work order failed.");
+                    } finally {
+                      setSubmitting(false);
+                    }
+                  })();
+                }}
+              >
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  value={woTitle}
+                  onChange={(e) => setWoTitle(e.target.value)}
+                  placeholder="Work order title (e.g. Repair main valve)"
+                  className="input text-[15px]"
+                />
+                <textarea
+                  rows={2}
+                  required
+                  minLength={5}
+                  value={woInstructions}
+                  onChange={(e) => setWoInstructions(e.target.value)}
+                  placeholder="Field instructions"
+                  className="input text-[15px]"
+                />
+                <button type="submit" disabled={submitting} className="btn btn-primary w-full">
+                  {submitting ? "Dispatching…" : "Dispatch work order"}
+                </button>
+              </form>
+              {workOrders.length > 0 && (
+                <ul className="mt-3 space-y-2 text-[14px]">
+                  {workOrders.map((wo) => (
+                    <li key={wo.work_order_id} className="rounded border border-brand-100 p-3">
+                      <div className="font-semibold">
+                        {wo.work_order_ref} · {wo.title}
+                      </div>
+                      <div className="text-iron">
+                        {wo.department_code.toUpperCase()} · {humanize(wo.status)}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {webhookDeliveries.length > 0 && (
+                <div className="mt-3 text-[14px] text-iron">
+                  Mock webhooks delivered: {webhookDeliveries.length} (latest:{" "}
+                  {webhookDeliveries[0].event_type}, HTTP {webhookDeliveries[0].http_status ?? 200})
+                </div>
+              )}
+              <div className="mt-4">
+                <Link
+                  href={`/track/${complaintId}/trace`}
+                  className="text-link text-[15px] font-semibold"
+                >
+                  Open public read-only trace →
+                </Link>
+              </div>
+            </section>
+
             <section>
               <SectionTitle>Other actions</SectionTitle>
+              {(session?.role === "supervisor" || session?.role === "admin") && (
+                <div className="mt-3 mb-4">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => {
+                      if (!session?.accessToken) return;
+                      void (async () => {
+                        setSubmitting(true);
+                        setError(null);
+                        try {
+                          const res = await apiFetch<{
+                            assigned: boolean;
+                            assigned_officer_id: string | null;
+                            explanation: string;
+                          }>(`/staff/complaints/${complaintId}/auto-assign`, {
+                            method: "POST",
+                            token: session.accessToken,
+                          });
+                          setFeedback(res.explanation);
+                          await loadDetail();
+                        } catch (err) {
+                          setError(err instanceof ApiError ? err.message : "Auto-assign failed.");
+                        } finally {
+                          setSubmitting(false);
+                        }
+                      })();
+                    }}
+                    className="btn btn-primary w-full"
+                  >
+                    Deterministic Auto-Assign (Workload-Aware)
+                  </button>
+                </div>
+              )}
               <div className="mt-3 divide-y divide-brand-200 border-y border-brand-200">
                 <Disclosure title="Assign to a department" group="actions">
                   <form

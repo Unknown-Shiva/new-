@@ -73,15 +73,18 @@ class MasterDataService:
                 "Pagination bounds must satisfy 1 <= limit <= 200, offset >= 0."
             )
 
-        if await self._master_repo.has_authoritative_categories():
-            rows = await self._master_repo.list_grievance_categories(
-                active_only=not include_inactive,
-                limit=limit + 1,
-                offset=offset,
-            )
+        rows = await self._master_repo.list_grievance_categories(
+            active_only=not include_inactive,
+            limit=limit + 1,
+            offset=offset,
+        )
+        if rows or (offset > 0 and await self._master_repo.has_authoritative_categories()):
             has_more = len(rows) > limit
             items = [CategoryItemResponse.from_master_record(item) for item in rows[:limit]]
             return CategoryListResponse(items=items, limit=limit, offset=offset, has_more=has_more)
+
+        if not include_inactive and await self._master_repo.has_authoritative_categories():
+            return CategoryListResponse(items=[], limit=limit, offset=offset, has_more=False)
 
         legacy = list(await self._legacy_repo.list_categories())
         sliced = legacy[offset : offset + limit + 1]

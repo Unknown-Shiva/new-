@@ -28,6 +28,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if container.database_manager is not None:
             try:
                 container.database_manager.initialize()
+                await container.realtime_broker.initialize_cursor()
             except ServiceUnavailableError as exc:
                 logger.error(
                     "Database pool not initialized at startup; readiness will fail closed",
@@ -47,6 +48,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         logger.info("Shutting down TakrarSetu backend service")
         if isinstance(container, ServiceContainer):
+            await container.realtime_broker.aclose()
             if isinstance(container.observability_tracer, LangfuseCompatibleTracer):
                 try:
                     await container.observability_tracer.flush_async(timeout_seconds=2.0)

@@ -35,6 +35,11 @@ class TransactionManager(Protocol):
         """Execute wrapped operations atomically, rolling back on error."""
         ...
 
+    @asynccontextmanager
+    def read_session(self) -> AsyncIterator[None]:
+        """Optionally share one read-only session across sequential lookups."""
+        ...
+
     def after_commit(self, callback: Callable[[], Awaitable[None]]) -> None:
         """Schedule an async callback to execute strictly after outermost transaction commit."""
         ...
@@ -52,6 +57,11 @@ class NoOpTransactionManager:
         frames = self._after_commit_frames.get()
         if frames:
             frames[-1].append(callback)
+
+    @asynccontextmanager
+    async def read_session(self) -> AsyncIterator[None]:
+        """No-op read session scope for in-memory mode."""
+        yield
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[None]:
@@ -91,6 +101,10 @@ class DatabaseManager:
         self._active_session: ContextVar[AsyncSession | None] = ContextVar(
             "active_db_session",
             default=None,
+        )
+        self._active_readonly: ContextVar[bool] = ContextVar(
+            "active_db_readonly",
+            default=False,
         )
         self._after_commit_frames: ContextVar[list[list[Callable[[], Awaitable[None]]]] | None] = (
             ContextVar("db_after_commit_frames", default=None)
@@ -156,10 +170,40 @@ class DatabaseManager:
         return self._engine, self._session_factory
 
     @asynccontextmanager
+    async def read_session(self) -> AsyncIterator[None]:
+        """Share one pooled session across sequential read queries in a request."""
+        ambient = self._active_session.get()
+        if ambient is not None:
+            yield
+            return
+
+        _, factory = self._require_factory()
+        try:
+            async with factory() as session, session.begin():
+                sess_token = self._active_session.set(session)
+                ro_token = self._active_readonly.set(True)
+                try:
+                    yield
+                finally:
+                    self._active_readonly.reset(ro_token)
+                    self._active_session.reset(sess_token)
+        except ServiceUnavailableError:
+            raise
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            _db_logger.error(
+                "Database read session failed",
+                extra={"context": {"error_type": type(exc).__name__}},
+            )
+            raise ServiceUnavailableError(
+                "Database service is temporarily unavailable.",
+                code="database_unavailable",
+            ) from exc
+
+    @asynccontextmanager
     async def transaction(self) -> AsyncIterator[None]:
         """Run multiple repository operations within one atomic PostgreSQL transaction."""
         ambient = self._active_session.get()
-        if ambient is not None:
+        if ambient is not None and not self._active_readonly.get():
             frames = self._after_commit_frames.get()
             if frames is not None:
                 frames.append([])

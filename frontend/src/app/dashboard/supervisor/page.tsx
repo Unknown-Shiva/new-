@@ -44,42 +44,50 @@ export default function SupervisorCommandPage() {
 
   const loadSupervisorData = useCallback(async () => {
     if (!session?.accessToken) return;
-    try {
-      const [deptRes, trendRes, recRes, driftRes, opsRes, queueRes] = await Promise.all([
-        apiFetch<{ departments: DepartmentAnalyticsItem[] }>("/analytics/departments", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<{ trends: TrendItem[] }>("/analytics/trends", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<{ items: ProactiveRecommendation[] }>("/recommendations?limit=30", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<ModelDriftReport>("/analytics/drift", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<OperationalStatus>("/ops/status", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-        apiFetch<{ items: StaffComplaintListItem[] }>("/staff/complaints?limit=15", {
-          token: session.accessToken,
-          onUnauthorized: logout,
-        }),
-      ]);
+    const token = session.accessToken;
+    const opts = { token, onUnauthorized: logout };
+    const [deptRes, trendRes, recRes, driftRes, opsRes, queueRes] = await Promise.allSettled([
+      apiFetch<{ departments: DepartmentAnalyticsItem[] }>("/analytics/departments", opts).then(
+        (res) => {
+          setDepartments(res.departments);
+          return res;
+        },
+      ),
+      apiFetch<{ trends: TrendItem[] }>("/analytics/trends", opts).then((res) => {
+        setTrends(res.trends.filter((t) => t.sufficient_evidence && t.trend_type !== "baseline"));
+        return res;
+      }),
+      apiFetch<{ items: ProactiveRecommendation[] }>("/recommendations?limit=30", opts).then(
+        (res) => {
+          setRecs(res.items);
+          return res;
+        },
+      ),
+      apiFetch<ModelDriftReport>("/analytics/drift", opts).then((res) => {
+        setDrift(res);
+        return res;
+      }),
+      apiFetch<OperationalStatus>("/ops/status", opts).then((res) => {
+        setOps(res);
+        return res;
+      }),
+      apiFetch<{ items: StaffComplaintListItem[] }>("/staff/complaints?limit=15", opts).then(
+        (res) => {
+          setQueueItems(res.items);
+          return res;
+        },
+      ),
+    ]);
+    const firstErr = [deptRes, trendRes, recRes, driftRes, opsRes, queueRes].find(
+      (r) => r.status === "rejected",
+    );
+    if (firstErr && firstErr.status === "rejected") {
+      const err = firstErr.reason;
+      setError(
+        err instanceof ApiError ? err.message : "Some department panels failed to refresh.",
+      );
+    } else {
       setError(null);
-      setDepartments(deptRes.departments);
-      setTrends(trendRes.trends.filter((t) => t.sufficient_evidence && t.trend_type !== "baseline"));
-      setRecs(recRes.items);
-      setDrift(driftRes);
-      setOps(opsRes);
-      setQueueItems(queueRes.items);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "We could not load the departments. Please try again.");
     }
   }, [session?.accessToken, logout]);
 

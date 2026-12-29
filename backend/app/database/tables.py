@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -80,6 +81,29 @@ complaints_table = Table(
     Column("assigned_department_code", String(64), nullable=True),
     Column("assigned_officer_id", String(128), nullable=True),
     Column("assigned_at", DateTime(timezone=True), nullable=True),
+    Column(
+        "administrative_unit_id",
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "administrative_units.id",
+            name="fk_complaints_administrative_unit_id",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    ),
+    Column(
+        "assigned_office_id",
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "offices.id",
+            name="fk_complaints_assigned_office_id",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    ),
+    Column("routing_status", String(32), nullable=False, server_default=text("'pending_routing'")),
+    Column("routing_failure_reason", Text, nullable=True),
+    Column("version", Integer, nullable=False, server_default=text("1")),
     Column("resolution_summary", Text, nullable=True),
     Column("resolution_proposed_by", String(128), nullable=True),
     Column("resolution_proposed_at", DateTime(timezone=True), nullable=True),
@@ -87,6 +111,10 @@ complaints_table = Table(
     Column("dispute_count", Integer, nullable=False, server_default=text("0")),
     Column("last_disputed_at", DateTime(timezone=True), nullable=True),
     Column("last_dispute_reason", Text, nullable=True),
+    Column("sentiment_label", String(32), nullable=True),
+    Column("sentiment_confidence", Float, nullable=True),
+    Column("sentiment_provider", String(64), nullable=True),
+    Column("sentiment_analyzed_at", DateTime(timezone=True), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     UniqueConstraint("complaint_id", name="uq_complaints_complaint_id"),
@@ -1211,3 +1239,430 @@ Index(
     "ix_ai_exec_traces_created_at",
     desc(ai_execution_traces_table.c.created_at),
 )
+
+# --- Phase 11: Outbound Department Webhook Deliveries ---
+
+department_webhook_deliveries_table = Table(
+    "department_webhook_deliveries",
+    metadata,
+    Column("delivery_id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column("complaint_id", String(16), nullable=False),
+    Column("department_code", String(64), nullable=False),
+    Column("event_type", String(64), nullable=False),
+    Column("endpoint_url", String(255), nullable=False),
+    Column("delivery_status", String(24), nullable=False),
+    Column("attempt_count", Integer, nullable=False, server_default=text("0")),
+    Column("max_attempts", Integer, nullable=False, server_default=text("3")),
+    Column("next_retry_at", DateTime(timezone=True), nullable=True),
+    Column("http_status", Integer, nullable=True),
+    Column("error_code", String(64), nullable=True),
+    Column("idempotency_key", String(160), nullable=False),
+    Column("payload", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("delivered_at", DateTime(timezone=True), nullable=True),
+    UniqueConstraint("idempotency_key", name="uq_dept_wh_deliveries_idempotency"),
+    CheckConstraint("attempt_count >= 0", name="dept_wh_attempt_nonneg"),
+    CheckConstraint("max_attempts >= 1", name="dept_wh_max_attempts_pos"),
+    CheckConstraint(
+        "delivery_status IN ('pending', 'delivered', 'failed', 'retry_scheduled')",
+        name="dept_wh_valid_status",
+    ),
+)
+
+Index(
+    "ix_dept_wh_deliveries_complaint",
+    department_webhook_deliveries_table.c.complaint_id,
+    desc(department_webhook_deliveries_table.c.created_at),
+)
+Index(
+    "ix_dept_wh_deliveries_retry",
+    department_webhook_deliveries_table.c.delivery_status,
+    department_webhook_deliveries_table.c.next_retry_at,
+)
+
+# --- Phase 12: Officer Directory & Complaint Assignment History ---
+
+department_officers_table = Table(
+    "department_officers",
+    metadata,
+    Column("id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column("officer_id", String(128), nullable=False),
+    Column("display_name", String(160), nullable=False),
+    Column(
+        "department_code",
+        String(64),
+        ForeignKey(
+            "departments.department_code",
+            name="fk_dept_officers_department_code",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    ),
+    Column("jurisdiction", String(128), nullable=True),
+    Column("taluka", String(128), nullable=True),
+    Column(
+        "category_specializations",
+        JSONB,
+        nullable=False,
+        server_default=text("'[]'::jsonb"),
+    ),
+    Column("is_supervisor", Boolean, nullable=False, server_default=text("false")),
+    Column("is_active", Boolean, nullable=False, server_default=text("true")),
+    Column("is_available", Boolean, nullable=False, server_default=text("true")),
+    Column("max_active_workload", Integer, nullable=False, server_default=text("10")),
+    Column("source_version", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("officer_id", name="uq_department_officers_officer_id"),
+    CheckConstraint("char_length(btrim(officer_id)) >= 2", name="officer_id_min_length"),
+    CheckConstraint("char_length(btrim(display_name)) > 0", name="display_name_nonempty"),
+    CheckConstraint(
+        "max_active_workload >= 1 AND max_active_workload <= 500",
+        name="valid_max_workload",
+    ),
+    CheckConstraint("char_length(btrim(source_version)) > 0", name="officer_source_version"),
+)
+
+Index(
+    "ix_dept_officers_dept_active",
+    department_officers_table.c.department_code,
+    department_officers_table.c.is_active,
+    department_officers_table.c.is_available,
+)
+
+complaint_assignments_table = Table(
+    "complaint_assignments",
+    metadata,
+    Column("assignment_id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column(
+        "complaint_id",
+        String(16),
+        ForeignKey(
+            "complaints.complaint_id",
+            name="fk_complaint_assignments_complaint_id",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    ),
+    Column("previous_department_code", String(64), nullable=True),
+    Column("new_department_code", String(64), nullable=True),
+    Column("previous_officer_id", String(128), nullable=True),
+    Column("new_officer_id", String(128), nullable=True),
+    Column("assignment_source", String(40), nullable=False),
+    Column("routing_status", String(32), nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("internal_remark", Text, nullable=True),
+    Column("actor_type", String(32), nullable=False),
+    Column("actor_id", String(128), nullable=False),
+    Column("policy_decision_id", PGUUID(as_uuid=True), nullable=True),
+    Column("idempotency_key", String(160), nullable=True),
+    Column("metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(
+        "assignment_source IN ("
+        "'automatic_policy', 'automatic_reclassification', 'manual_supervisor', "
+        "'manual_officer', 'unassigned_fallback', 'officer_unassigned'"
+        ")",
+        name="valid_assignment_source",
+    ),
+    CheckConstraint(
+        "routing_status IN ('pending_routing', 'awaiting_officer', 'assigned')",
+        name="valid_assignment_routing_status",
+    ),
+    CheckConstraint("actor_type IN ('user', 'system', 'ai_system')", name="assign_actor_type"),
+    CheckConstraint("char_length(btrim(reason)) > 0", name="assign_reason_nonempty"),
+)
+
+Index(
+    "ix_complaint_assignments_complaint_created",
+    complaint_assignments_table.c.complaint_id,
+    desc(complaint_assignments_table.c.created_at),
+)
+Index(
+    "ix_complaint_assignments_new_officer",
+    complaint_assignments_table.c.new_officer_id,
+    desc(complaint_assignments_table.c.created_at),
+)
+Index(
+    "ix_complaint_assignments_idempotency",
+    complaint_assignments_table.c.idempotency_key,
+    unique=True,
+    postgresql_where=text("idempotency_key IS NOT NULL"),
+)
+
+work_orders_table = Table(
+    "work_orders",
+    metadata,
+    Column("work_order_id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column("work_order_ref", String(32), nullable=False),
+    Column(
+        "complaint_id",
+        String(16),
+        ForeignKey(
+            "complaints.complaint_id",
+            name="fk_work_orders_complaint_id",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    ),
+    Column("department_code", String(64), nullable=False),
+    Column("assigned_officer_id", String(128), nullable=True),
+    Column("title", String(255), nullable=False),
+    Column("instructions", Text, nullable=False),
+    Column("status", String(32), nullable=False, server_default=text("'dispatched'")),
+    Column("priority", String(16), nullable=False, server_default=text("'normal'")),
+    Column("created_by", String(128), nullable=False),
+    Column("is_mock_dispatch", Boolean, nullable=False, server_default=text("true")),
+    Column("idempotency_key", String(160), nullable=True),
+    Column("dispatched_at", DateTime(timezone=True), nullable=True),
+    Column("completed_at", DateTime(timezone=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("work_order_ref", name="uq_work_orders_ref"),
+    CheckConstraint(
+        "status IN ('created', 'dispatched', 'in_progress', 'completed', 'cancelled')",
+        name="valid_work_order_status",
+    ),
+    CheckConstraint(
+        "priority IN ('low', 'normal', 'high', 'urgent')",
+        name="valid_work_order_priority",
+    ),
+    CheckConstraint("char_length(btrim(title)) > 0", name="wo_title_nonempty"),
+    CheckConstraint("char_length(btrim(instructions)) > 0", name="wo_instructions_nonempty"),
+)
+
+Index(
+    "ix_work_orders_complaint_created",
+    work_orders_table.c.complaint_id,
+    desc(work_orders_table.c.created_at),
+)
+Index(
+    "ix_work_orders_dept_status",
+    work_orders_table.c.department_code,
+    work_orders_table.c.status,
+    desc(work_orders_table.c.created_at),
+)
+Index(
+    "ix_work_orders_idempotency",
+    work_orders_table.c.idempotency_key,
+    unique=True,
+    postgresql_where=text("idempotency_key IS NOT NULL"),
+)
+
+# --- Administrative Hierarchy & Service Offices (Phase 1 New Features) ---
+
+administrative_units_table = Table(
+    "administrative_units",
+    metadata,
+    Column("id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column("unit_code", String(64), nullable=False),
+    Column("name", String(160), nullable=False),
+    Column("unit_type", String(32), nullable=False),
+    Column(
+        "parent_id",
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "administrative_units.id",
+            name="fk_admin_units_parent_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    ),
+    Column("is_active", Boolean, nullable=False, server_default=text("true")),
+    Column("is_synthetic", Boolean, nullable=False, server_default=text("false")),
+    Column("source_version", String(64), nullable=False),
+    Column("metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("unit_code", name="uq_administrative_units_unit_code"),
+    CheckConstraint("char_length(btrim(unit_code)) >= 2", name="unit_code_min_length"),
+    CheckConstraint("char_length(btrim(name)) > 0", name="name_nonempty"),
+    CheckConstraint(
+        "unit_type IN ("
+        "'district', 'taluka', 'gram_panchayat', 'village', "
+        "'urban_local_body', 'municipal_zone', 'ward'"
+        ")",
+        name="valid_unit_type",
+    ),
+    CheckConstraint("parent_id IS NULL OR parent_id <> id", name="no_self_parent"),
+    CheckConstraint(
+        "unit_type <> 'district' OR parent_id IS NULL",
+        name="district_is_root",
+    ),
+    CheckConstraint("char_length(btrim(source_version)) > 0", name="source_version_nonempty"),
+)
+
+Index("ix_administrative_units_parent_id", administrative_units_table.c.parent_id)
+Index(
+    "ix_administrative_units_type_active",
+    administrative_units_table.c.unit_type,
+    administrative_units_table.c.is_active,
+)
+
+offices_table = Table(
+    "offices",
+    metadata,
+    Column("id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column("office_code", String(64), nullable=False),
+    Column("office_name", String(180), nullable=False),
+    Column("office_type", String(48), nullable=False),
+    Column(
+        "administrative_unit_id",
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "administrative_units.id",
+            name="fk_offices_admin_unit_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    ),
+    Column(
+        "department_id",
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "departments.id",
+            name="fk_offices_department_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    ),
+    Column("is_active", Boolean, nullable=False, server_default=text("true")),
+    Column("is_synthetic", Boolean, nullable=False, server_default=text("false")),
+    Column("source_version", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("office_code", name="uq_offices_office_code"),
+    CheckConstraint("char_length(btrim(office_code)) >= 2", name="office_code_min_length"),
+    CheckConstraint("char_length(btrim(office_name)) > 0", name="office_name_nonempty"),
+    CheckConstraint(
+        "office_type IN ("
+        "'collectorate', 'zilla_parishad', 'bdo_office', 'gram_panchayat_office', "
+        "'ulb_hq', 'municipal_zone_office', 'municipal_dept_office', "
+        "'district_dept_office', 'system_office'"
+        ")",
+        name="valid_office_type",
+    ),
+    CheckConstraint("char_length(btrim(source_version)) > 0", name="source_version_nonempty"),
+)
+
+Index("ix_offices_admin_unit", offices_table.c.administrative_unit_id)
+Index("ix_offices_department_id", offices_table.c.department_id)
+Index(
+    "ix_offices_type_active",
+    offices_table.c.office_type,
+    offices_table.c.is_active,
+)
+
+user_assignments_table = Table(
+    "user_assignments",
+    metadata,
+    Column("id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column("user_actor_id", String(128), nullable=False),
+    Column("canonical_role", String(32), nullable=False),
+    Column("designation", String(120), nullable=True),
+    Column(
+        "office_id",
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "offices.id",
+            name="fk_user_assignments_office_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    ),
+    Column(
+        "jurisdiction_unit_id",
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            "administrative_units.id",
+            name="fk_user_assignments_jurisdiction_unit_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    ),
+    Column("is_primary", Boolean, nullable=False, server_default=text("false")),
+    Column("is_active", Boolean, nullable=False, server_default=text("true")),
+    Column("effective_from", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("effective_to", DateTime(timezone=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint("char_length(btrim(user_actor_id)) > 0", name="actor_id_nonempty"),
+    CheckConstraint(
+        "canonical_role IN ('local_officer', 'local_supervisor', 'authority_head', 'collector')",
+        name="valid_assignable_role",
+    ),
+    CheckConstraint(
+        "effective_to IS NULL OR effective_to >= effective_from",
+        name="effective_window_valid",
+    ),
+)
+
+Index(
+    "ix_user_assignments_single_primary",
+    user_assignments_table.c.user_actor_id,
+    unique=True,
+    postgresql_where=text("is_active IS TRUE AND is_primary IS TRUE"),
+)
+Index(
+    "ix_user_assignments_active_pair",
+    user_assignments_table.c.user_actor_id,
+    user_assignments_table.c.office_id,
+    user_assignments_table.c.canonical_role,
+    unique=True,
+    postgresql_where=text("is_active IS TRUE"),
+)
+Index(
+    "ix_user_assignments_office_active",
+    user_assignments_table.c.office_id,
+    user_assignments_table.c.is_active,
+)
+Index(
+    "ix_user_assignments_unit_active",
+    user_assignments_table.c.jurisdiction_unit_id,
+    user_assignments_table.c.is_active,
+)
+
+complaint_feedback_table = Table(
+    "complaint_feedback",
+    metadata,
+    Column("feedback_id", PGUUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column(
+        "complaint_id",
+        String(16),
+        ForeignKey(
+            "complaints.complaint_id",
+            name="fk_complaint_feedback_complaint_id",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    ),
+    Column("citizen_user_ref", String(128), nullable=False),
+    Column("rating", Integer, nullable=False),
+    Column("comment", Text, nullable=True),
+    Column("reason_tags", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("low_rating_signal", Boolean, nullable=False, server_default=text("false")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("complaint_id", name="uq_complaint_feedback_complaint_id"),
+    CheckConstraint("rating >= 1 AND rating <= 5", name="rating"),
+)
+
+realtime_events_table = Table(
+    "realtime_events",
+    metadata,
+    Column("seq", BigInteger, primary_key=True, autoincrement=True),
+    Column("event_id", String(64), nullable=False),
+    Column("event_type", String(64), nullable=False),
+    Column("complaint_id", String(16), nullable=True),
+    Column("department_code", String(64), nullable=True),
+    Column("originating_channel", String(32), nullable=True),
+    Column("incident_id", String(64), nullable=True),
+    Column("target_roles", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("target_actor_ids", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("payload", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("event_id", name="uq_realtime_events_event_id"),
+)
+
+Index("ix_realtime_events_created_at", realtime_events_table.c.created_at)

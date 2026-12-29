@@ -83,13 +83,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           try {
             const payload = JSON.parse(msg.data) as RealtimeEventPayload;
             if (payload && typeof payload.event_id === "string") {
-              setEvents((prev) => {
-                const applied = applyRealtimeEvent(prev, eventSeq, payload, 25);
-                if (applied.accepted) {
-                  setEventSeq(applied.eventSeq);
-                }
-                return applied.events;
-              });
+              if (seenEventIds.has(payload.event_id)) return;
+              seenEventIds.add(payload.event_id);
+              if (seenEventIds.size > 200) {
+                const oldest = seenEventIds.values().next().value;
+                if (typeof oldest === "string") seenEventIds.delete(oldest);
+              }
+              setEvents((prev) => applyRealtimeEvent(prev, 0, payload, 25).events);
+              setEventSeq((prevSeq) =>
+                Math.max(prevSeq + 1, typeof payload.sequence === "number" ? payload.sequence : 1),
+              );
             }
           } catch {
             // Ignore non-JSON keepalive frames
@@ -100,14 +103,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    const seenEventIds = new Set<string>();
+    let hiddenSinceMs: number | null = null;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenSinceMs = Date.now();
+        return;
+      }
+      if (hiddenSinceMs !== null && Date.now() - hiddenSinceMs > 5000) {
+        setEventSeq((prevSeq) => prevSeq + 1);
+      }
+      hiddenSinceMs = null;
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
     void connect();
 
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       clearTimeout(retry);
       source?.close();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.accessToken]);
 
   const value = useMemo<AuthContextValue>(

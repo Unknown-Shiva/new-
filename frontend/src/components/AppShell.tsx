@@ -7,11 +7,18 @@ import { Bell, CheckCheck, WifiOff } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { humanize } from "@/lib/format";
-import { NotificationItem, NotificationListResponse, Role } from "@/lib/types";
+import { loadCachedDepartments } from "@/lib/masterLists";
+import {
+  AuthTokenResponse,
+  NotificationItem,
+  NotificationListResponse,
+  Role,
+} from "@/lib/types";
 
 const CITIZEN_NAV = [
   { href: "/track", label: "My complaints" },
   { href: "/track/new", label: "Report a problem" },
+  { href: "/track/explore", label: "Local issues" },
   { href: "/track/preferences", label: "Alert settings" },
 ];
 const OFFICER_NAV = [
@@ -57,13 +64,16 @@ export function AppShell({
   action,
   lead,
 }: AppShellProps) {
-  const { session, ready, logout, realtimeConnected, eventSeq } = useAuth();
+  const { session, ready, setSession, logout, realtimeConnected, eventSeq } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [markingId, setMarkingId] = useState<string | null>(null);
+  const [departments, setDepartments] = useState<Array<{ department_code: string; department_name: string }>>([]);
+  const [switchingContext, setSwitchingContext] = useState(false);
+  const [showReconnectNotice, setShowReconnectNotice] = useState(false);
   const allowedRolesKey = allowedRoles.join(",");
 
   const loadNotifications = useCallback(async () => {
@@ -83,7 +93,29 @@ export function AppShell({
   useEffect(() => {
     if (!ready) return;
     if (!session) {
-      router.replace("/login");
+      const allowedSet = allowedRolesKey ? allowedRolesKey.split(",") : [];
+      const allowsStaff = allowedSet.some((r) => r !== "student");
+      if (allowsStaff) {
+        apiFetch<AuthTokenResponse>("/auth/prototype-context", {
+          method: "POST",
+          body: { role: "supervisor" },
+        })
+          .then((res) => {
+            setSession({
+              accessToken: res.access_token,
+              actorId: res.actor_id,
+              role: res.role,
+              departmentCode: res.department_code,
+              scopes: res.scopes,
+              expiresAtMs: Date.now() + res.expires_in * 1000,
+            });
+          })
+          .catch(() => {
+            router.replace("/login");
+          });
+      } else {
+        router.replace("/login");
+      }
       return;
     }
     const allowedSet = allowedRolesKey ? allowedRolesKey.split(",") : [];
@@ -92,7 +124,63 @@ export function AppShell({
       return;
     }
     void loadNotifications();
-  }, [ready, session, allowedRolesKey, router, loadNotifications, eventSeq]);
+  }, [ready, session, allowedRolesKey, router, loadNotifications, eventSeq, setSession]);
+
+  const token = session?.accessToken;
+  const role = session?.role;
+  useEffect(() => {
+    if (!token || role === "student") return;
+    let active = true;
+    loadCachedDepartments(token)
+      .then((items) => {
+        if (active) setDepartments(items);
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, role]);
+
+  useEffect(() => {
+    if (realtimeConnected) {
+      setShowReconnectNotice(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowReconnectNotice(true), 2500);
+    return () => clearTimeout(timer);
+  }, [realtimeConnected]);
+
+  const switchPrototypeContext = async (value: string) => {
+    if (switchingContext) return;
+    setSwitchingContext(true);
+    try {
+      const body =
+        value === "__supervisor__"
+          ? { role: "supervisor", department_code: null }
+          : value === "__admin__"
+            ? { role: "admin", department_code: null }
+            : { role: "officer", department_code: value };
+      const res = await apiFetch<AuthTokenResponse>("/auth/prototype-context", {
+        method: "POST",
+        body,
+      });
+      setSession({
+        accessToken: res.access_token,
+        actorId: res.actor_id,
+        role: res.role,
+        departmentCode: res.department_code,
+        scopes: res.scopes,
+        expiresAtMs: Date.now() + res.expires_in * 1000,
+      });
+      router.refresh();
+    } catch {
+      // Ignore if prototype context is disabled
+    } finally {
+      setSwitchingContext(false);
+    }
+  };
 
   const markRead = async (notificationId: string) => {
     if (!session?.accessToken || markingId === notificationId) return;
@@ -133,6 +221,9 @@ export function AppShell({
       >
         Skip to content
       </a>
+      <div className="bg-brand-ink px-4 py-1.5 text-center text-[12px] font-semibold tracking-wide text-white">
+        DEMO MODE — NOT PRODUCTION AUTHENTICATION (Prototype Persona &amp; Department Context)
+      </div>
       <header className="z-10 border-b border-brand-100 bg-white lg:sticky lg:top-0">
         <div className="page-width flex flex-wrap items-center justify-between gap-x-3 md:gap-x-6 lg:h-[72px] lg:flex-nowrap">
           <Link href="/" className="py-4 text-2xl font-bold tracking-tight">
@@ -179,13 +270,31 @@ export function AppShell({
               )}
             </button>
             {isStaff && (
-              <span className="hidden text-[15px] leading-5 text-iron xl:block">
-                {session.actorId}
-                <span className="block">
+              <div className="hidden items-center gap-2 xl:flex">
+                <label htmlFor="prototype-dept-switch" className="sr-only">
+                  Prototype department switcher
+                </label>
+                <select
+                  id="prototype-dept-switch"
+                  aria-label="Prototype department switcher"
+                  disabled={switchingContext}
+                  value={session.departmentCode ?? "__supervisor__"}
+                  onChange={(e) => void switchPrototypeContext(e.target.value)}
+                  className="max-w-[210px] rounded border border-brand-100 bg-brand-50 px-2.5 py-1.5 text-[14px] font-medium text-ink"
+                >
+                  <option value="__supervisor__">Collector / Supervisor (All)</option>
+                  <option value="__admin__">System Admin (Config)</option>
+                  {departments.map((d) => (
+                    <option key={d.department_code} value={d.department_code}>
+                      Dept: {d.department_name}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[14px] leading-5 text-iron">
                   {humanize(session.role)}
-                  {session.departmentCode && `, ${session.departmentCode.toUpperCase()}`}
+                  {session.departmentCode && ` (${session.departmentCode.toUpperCase()})`}
                 </span>
-              </span>
+              </div>
             )}
             <button
               type="button"
@@ -253,7 +362,7 @@ export function AppShell({
         )}
       </header>
 
-      {!realtimeConnected && (
+      {showReconnectNotice && !realtimeConnected && (
         <p role="status" className="late-notice bg-brand-ink text-[16px] text-white">
           <span className="page-width flex items-center gap-2 py-2.5">
             <WifiOff aria-hidden className="size-[18px] shrink-0" />

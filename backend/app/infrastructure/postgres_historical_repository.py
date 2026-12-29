@@ -1122,3 +1122,36 @@ class PostgreSQLHistoricalRepository:
                 "Failed to list incidents linked to complaint.",
                 code="database_unavailable",
             ) from exc
+
+    async def list_incidents_for_complaints(
+        self, complaint_ids: Sequence[str]
+    ) -> dict[str, tuple[IncidentRecord, ...]]:
+        cleaned = [cid.strip().upper() for cid in dict.fromkeys(complaint_ids) if cid]
+        if not cleaned:
+            return {}
+        stmt = (
+            select(
+                incident_complaints_table.c.complaint_id.label("linked_complaint_id"),
+                incidents_table,
+            )
+            .select_from(
+                incident_complaints_table.join(
+                    incidents_table,
+                    incident_complaints_table.c.incident_id == incidents_table.c.incident_id,
+                )
+            )
+            .where(incident_complaints_table.c.complaint_id.in_(cleaned))
+            .order_by(desc(incidents_table.c.last_reported_at))
+        )
+        try:
+            async with self._db.session_scope() as (session, _):
+                rows = (await session.execute(stmt)).mappings().all()
+        except SQLAlchemyError as exc:
+            raise ServiceUnavailableError(
+                "Failed to batch-load incidents linked to complaints.",
+                code="database_unavailable",
+            ) from exc
+        grouped: dict[str, list[IncidentRecord]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["linked_complaint_id"]), []).append(_row_to_incident(row))
+        return {cid: tuple(items) for cid, items in grouped.items()}

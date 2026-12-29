@@ -35,7 +35,14 @@ from app.database.tables import (
 )
 from app.models.audit import AuditEntry
 from app.models.complaint import CategoryOption, ComplaintRecord
-from app.models.enums import ActorType, Channel, ComplaintStatus, Language, UrgencyLevel
+from app.models.enums import (
+    ActorType,
+    Channel,
+    ComplaintStatus,
+    Language,
+    SentimentLabel,
+    UrgencyLevel,
+)
 
 _repo_logger = logging.getLogger(f"{APP_LOGGER_NAME}.repositories")
 
@@ -116,6 +123,14 @@ def _row_to_complaint(row: RowMapping) -> ComplaintRecord:
             str(row["assigned_officer_id"]) if row.get("assigned_officer_id") is not None else None
         ),
         assigned_at=_to_utc(row["assigned_at"]) if row.get("assigned_at") is not None else None,
+        administrative_unit_id=(
+            row["administrative_unit_id"]
+            if row.get("administrative_unit_id") is not None
+            else None
+        ),
+        assigned_office_id=(
+            row["assigned_office_id"] if row.get("assigned_office_id") is not None else None
+        ),
         resolution_summary=(
             str(row["resolution_summary"]) if row.get("resolution_summary") is not None else None
         ),
@@ -140,6 +155,26 @@ def _row_to_complaint(row: RowMapping) -> ComplaintRecord:
         ),
         last_dispute_reason=(
             str(row["last_dispute_reason"]) if row.get("last_dispute_reason") is not None else None
+        ),
+        sentiment_label=(
+            SentimentLabel(str(row["sentiment_label"]))
+            if row.get("sentiment_label") is not None
+            else None
+        ),
+        sentiment_confidence=(
+            float(row["sentiment_confidence"])
+            if row.get("sentiment_confidence") is not None
+            else None
+        ),
+        sentiment_provider=(
+            str(row["sentiment_provider"])
+            if row.get("sentiment_provider") is not None
+            else None
+        ),
+        sentiment_analyzed_at=(
+            _to_utc(row["sentiment_analyzed_at"])
+            if row.get("sentiment_analyzed_at") is not None
+            else None
         ),
         created_at=_to_utc(row["created_at"]),
         updated_at=_to_utc(row["updated_at"]),
@@ -313,6 +348,16 @@ class PostgreSQLComplaintRepository:
                         status=record.status.value,
                         confirmed_by_submitter=record.confirmed_by_submitter,
                         submission_idempotency_key=record.idempotency_key,
+                        administrative_unit_id=record.administrative_unit_id,
+                        assigned_office_id=record.assigned_office_id,
+                        sentiment_label=(
+                            record.sentiment_label.value
+                            if record.sentiment_label is not None
+                            else None
+                        ),
+                        sentiment_confidence=record.sentiment_confidence,
+                        sentiment_provider=record.sentiment_provider,
+                        sentiment_analyzed_at=record.sentiment_analyzed_at,
                         created_at=record.created_at,
                         updated_at=record.updated_at,
                     )
@@ -573,6 +618,103 @@ class PostgreSQLComplaintRepository:
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             _repo_logger.error(
                 "Failed filtered complaint query in PostgreSQL",
+                extra={"context": {"error_type": type(exc).__name__}},
+            )
+            raise ServiceUnavailableError(
+                "Database service is temporarily unavailable.",
+                code="database_unavailable",
+            ) from exc
+
+    async def set_initial_routing(
+        self,
+        *,
+        complaint_id: str,
+        department_code: str | None,
+        assigned_office_id: UUID | None,
+        updated_at: datetime,
+    ) -> ComplaintRecord:
+        """Persist initial deterministic department/office routing without assigning an officer."""
+        ts = _to_utc(updated_at)
+        try:
+            async with self._db.session_scope() as (session, _):
+                if department_code is None and assigned_office_id is None:
+                    existing_row = (
+                        (
+                            await session.execute(
+                                select(complaints_table).where(
+                                    complaints_table.c.complaint_id == complaint_id
+                                )
+                            )
+                        )
+                        .mappings()
+                        .one_or_none()
+                    )
+                    if existing_row is None:
+                        raise NotFoundError(f"Complaint '{complaint_id}' was not found.")
+                    existing = _row_to_complaint(existing_row)
+                    if (
+                        existing.status is ComplaintStatus.AWAITING_REVIEW
+                        and existing.assigned_officer_id is None
+                        and existing.assigned_department_code is None
+                        and existing.assigned_office_id is None
+                    ):
+                        return existing
+                    raise ConflictError(
+                        "Initial routing has already been set or complaint is no longer eligible "
+                        "for initial routing.",
+                        code="initial_routing_conflict",
+                    )
+
+                stmt = (
+                    update(complaints_table)
+                    .where(
+                        complaints_table.c.complaint_id == complaint_id,
+                        complaints_table.c.status == ComplaintStatus.AWAITING_REVIEW.value,
+                        complaints_table.c.assigned_department_code.is_(None),
+                        complaints_table.c.assigned_office_id.is_(None),
+                        complaints_table.c.assigned_officer_id.is_(None),
+                    )
+                    .values(
+                        assigned_department_code=department_code,
+                        assigned_office_id=assigned_office_id,
+                        updated_at=ts,
+                    )
+                    .returning(*complaints_table.c)
+                )
+                row = (await session.execute(stmt)).mappings().one_or_none()
+                if row is not None:
+                    return _row_to_complaint(row)
+                existing_row = (
+                    (
+                        await session.execute(
+                            select(complaints_table).where(
+                                complaints_table.c.complaint_id == complaint_id
+                            )
+                        )
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                if existing_row is None:
+                    raise NotFoundError(f"Complaint '{complaint_id}' was not found.")
+                existing = _row_to_complaint(existing_row)
+                if (
+                    existing.status is ComplaintStatus.AWAITING_REVIEW
+                    and existing.assigned_officer_id is None
+                    and existing.assigned_department_code == department_code
+                    and existing.assigned_office_id == assigned_office_id
+                ):
+                    return existing
+                raise ConflictError(
+                    "Initial routing has already been set or complaint is no longer eligible "
+                    "for initial routing.",
+                    code="initial_routing_conflict",
+                )
+        except (NotFoundError, ConflictError, ServiceUnavailableError):
+            raise
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            _repo_logger.error(
+                "Failed initial complaint routing in PostgreSQL",
                 extra={"context": {"error_type": type(exc).__name__}},
             )
             raise ServiceUnavailableError(
