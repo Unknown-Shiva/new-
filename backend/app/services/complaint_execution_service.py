@@ -1,0 +1,299 @@
+"""Staff evidence and verification before a citizen receives the proposed fix."""
+
+from uuid import UUID
+
+from app.core.errors import AuthorizationError, ConflictError, NotFoundError, ValidationAppError
+from app.core.logging import request_id_var
+from app.core.security import ActorContext
+from app.database.engine import DatabaseManager
+from app.infrastructure.postgres_execution_repository import PostgreSQLExecutionRepository
+from app.interfaces.audit import AuditSink
+from app.interfaces.clock import Clock
+from app.models.audit import AuditEntry
+from app.models.complaint import ComplaintRecord
+from app.models.enums import ActorType, CanonicalRole, ComplaintStatus
+from app.models.execution import (
+    MAX_EVIDENCE_BYTES,
+    MAX_EVIDENCE_FILES,
+    DecideResolutionReview,
+    EvidenceItem,
+    ExecutionWorkspace,
+    PendingReviewPage,
+    ResolutionReview,
+    SubmitResolutionReview,
+)
+from app.services.authorization_service import (
+    ComplaintAccessAction,
+    HierarchicalAuthorizationService,
+)
+from app.services.complaint_workflow_service import ComplaintWorkflowService
+
+_FILE_SIGNATURES = {
+    "image/jpeg": b"\xff\xd8\xff",
+    "image/png": b"\x89PNG\r\n\x1a\n",
+    "application/pdf": b"%PDF-",
+}
+_REVIEW_ROLES = {CanonicalRole.LOCAL_SUPERVISOR, CanonicalRole.SYSTEM_ADMIN}
+_STAFF_ROLES = _REVIEW_ROLES | {CanonicalRole.LOCAL_OFFICER}
+_OPEN_FOR_WORK = {ComplaintStatus.UNDER_REVIEW, ComplaintStatus.REOPENED}
+
+
+class ComplaintExecutionService:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        workflow: ComplaintWorkflowService,
+        authorization: HierarchicalAuthorizationService,
+        audit: AuditSink,
+        clock: Clock,
+    ) -> None:
+        self._db = db
+        self._repo = PostgreSQLExecutionRepository(db)
+        self._workflow = workflow
+        self._authorization = authorization
+        self._audit = audit
+        self._clock = clock
+
+    async def authorize(
+        self,
+        actor: ActorContext,
+        complaint_id: str,
+        *,
+        action: ComplaintAccessAction,
+    ) -> ComplaintRecord:
+        if actor.canonical_role not in _STAFF_ROLES:
+            raise AuthorizationError("Only authorized complaint staff can access evidence.")
+        record = await self._workflow.enforce_complaint_department_scope(actor, complaint_id)
+        if record.administrative_unit_id is not None or record.assigned_office_id is not None:
+            await self._authorization.enforce_complaint_access(
+                actor,
+                action=action,
+                complaint_unit_id=record.administrative_unit_id,
+                complaint_office_id=record.assigned_office_id,
+                complaint_department_code=record.assigned_department_code,
+            )
+        return record
+
+    async def workspace(self, actor: ActorContext, complaint_id: str) -> ExecutionWorkspace:
+        async with self._db.read_session():
+            record = await self.authorize(actor, complaint_id, action=ComplaintAccessAction.READ)
+            return ExecutionWorkspace(
+                available=True,
+                evidence=await self._repo.list_evidence(record.complaint_id),
+                latest_review=await self._repo.get_review(record.complaint_id),
+            )
+
+    async def pending_reviews(self, actor: ActorContext, after: int) -> PendingReviewPage:
+        if actor.canonical_role not in _REVIEW_ROLES:
+            raise AuthorizationError("Only reviewers can access the verification queue.")
+        page_size = 25
+        async with self._db.read_session():
+            candidates = await self._repo.pending_reviews(
+                after=after,
+                department_code=(
+                    actor.department_code
+                    if actor.canonical_role is not CanonicalRole.SYSTEM_ADMIN
+                    else None
+                ),
+                limit=page_size + 1,
+            )
+            items = []
+            for _, item in candidates[:page_size]:
+                try:
+                    await self.authorize(
+                        actor,
+                        item.complaint_id,
+                        action=ComplaintAccessAction.MANAGE,
+                    )
+                except AuthorizationError:
+                    continue
+                items.append(item)
+            return PendingReviewPage(
+                available=True,
+                items=items,
+                next_after=candidates[page_size - 1][0] if len(candidates) > page_size else None,
+            )
+
+    async def download(
+        self,
+        actor: ActorContext,
+        complaint_id: str,
+        evidence_id: UUID,
+    ) -> tuple[EvidenceItem, bytes]:
+        async with self._db.read_session():
+            record = await self.authorize(actor, complaint_id, action=ComplaintAccessAction.READ)
+            result = await self._repo.read_evidence(record.complaint_id, evidence_id)
+            if result is None:
+                raise NotFoundError("Evidence file was not found for this complaint.")
+            item, content, _ = result
+            return item, content
+
+    async def upload(
+        self,
+        actor: ActorContext,
+        complaint_id: str,
+        evidence_id: UUID,
+        filename: str,
+        media_type: str,
+        content: bytes,
+    ) -> EvidenceItem:
+        if (
+            not filename
+            or len(filename) > 160
+            or any(char in "/\\" or not char.isprintable() for char in filename)
+        ):
+            raise ValidationAppError("Supply a valid file name of at most 160 characters.")
+        signature = _FILE_SIGNATURES.get(media_type)
+        if signature is None or not content.startswith(signature):
+            raise ValidationAppError("Evidence must be a JPEG, PNG, or PDF file.")
+        if len(content) > MAX_EVIDENCE_BYTES:
+            raise ValidationAppError("Evidence cannot exceed 5 MiB.")
+
+        async with self._db.transaction():
+            await self._repo.lock_complaint(complaint_id)
+            record = await self.authorize(actor, complaint_id, action=ComplaintAccessAction.MANAGE)
+            existing = await self._repo.read_evidence(complaint_id, evidence_id)
+            if existing is not None:
+                item, prior_content, uploaded_by = existing
+                if (actor.actor_id, filename, media_type, content) == (
+                    uploaded_by,
+                    item.filename,
+                    item.media_type,
+                    prior_content,
+                ):
+                    return item
+                raise ConflictError("This evidence ID is already in use.")
+            if record.status not in _OPEN_FOR_WORK | {ComplaintStatus.AWAITING_REVIEW}:
+                raise ConflictError(
+                    "Evidence can only be added while the complaint is open for work."
+                )
+            latest = await self._repo.get_review(complaint_id)
+            if latest is not None and latest.decision is None:
+                raise ConflictError("Wait for the pending review before adding more evidence.")
+            if len(await self._repo.list_evidence(complaint_id)) >= MAX_EVIDENCE_FILES:
+                raise ConflictError("A complaint can have at most 10 evidence files.")
+
+            item = EvidenceItem(
+                evidence_id=evidence_id,
+                filename=filename,
+                media_type=media_type,
+                byte_count=len(content),
+                uploaded_at=self._clock.now_utc(),
+            )
+            await self._repo.save_evidence(complaint_id, item, content, actor.actor_id)
+            await self._record(actor, complaint_id, "resolution_evidence_added", evidence_id)
+            return item
+
+    async def submit(
+        self,
+        actor: ActorContext,
+        complaint_id: str,
+        review_id: UUID,
+        payload: SubmitResolutionReview,
+    ) -> ResolutionReview:
+        async with self._db.transaction():
+            await self._repo.lock_complaint(complaint_id)
+            record = await self.authorize(actor, complaint_id, action=ComplaintAccessAction.MANAGE)
+            existing = await self._repo.get_review(complaint_id, review_id)
+            if existing is not None:
+                if (
+                    existing.submitted_by == actor.actor_id
+                    and existing.resolution_summary == payload.resolution_summary
+                ):
+                    return existing
+                raise ConflictError("This review ID is already in use.")
+            if record.status not in _OPEN_FOR_WORK:
+                raise ConflictError("Start work on the complaint before requesting verification.")
+            latest = await self._repo.get_review(complaint_id)
+            if latest is not None and latest.decision is None:
+                raise ConflictError("A review is already pending for this complaint.")
+            items = await self._repo.list_evidence(complaint_id)
+            if not items:
+                raise ConflictError("Upload at least one evidence file before requesting review.")
+            review = ResolutionReview(
+                review_id=review_id,
+                resolution_summary=payload.resolution_summary,
+                evidence_ids=[item.evidence_id for item in items],
+                submitted_by=actor.actor_id,
+                submitted_at=self._clock.now_utc(),
+                complaint_updated_at=record.updated_at,
+                decision=None,
+                remarks=None,
+                reviewed_at=None,
+                reviewed_by=None,
+            )
+            await self._repo.save_review(complaint_id, review)
+            await self._record(actor, complaint_id, "resolution_review_requested", review_id)
+            return review
+
+    async def decide(
+        self,
+        actor: ActorContext,
+        complaint_id: str,
+        review_id: UUID,
+        payload: DecideResolutionReview,
+    ) -> ResolutionReview:
+        if actor.canonical_role not in _REVIEW_ROLES:
+            raise AuthorizationError("Only a supervisor or system admin can decide a review.")
+        async with self._db.transaction():
+            await self._repo.lock_complaint(complaint_id)
+            record = await self.authorize(actor, complaint_id, action=ComplaintAccessAction.MANAGE)
+            review = await self._repo.get_review(complaint_id, review_id)
+            if review is None:
+                raise NotFoundError("Resolution review was not found for this complaint.")
+            if review.submitted_by == actor.actor_id:
+                raise AuthorizationError("A reviewer must be different from the staff submitter.")
+            if review.decision is not None:
+                if (review.decision, review.remarks, review.reviewed_by) == (
+                    payload.decision,
+                    payload.remarks,
+                    actor.actor_id,
+                ):
+                    return review
+                raise ConflictError("This review has already been decided.")
+            if payload.decision == "approved" and (
+                record.status not in _OPEN_FOR_WORK
+                or record.updated_at != review.complaint_updated_at
+            ):
+                raise ConflictError(
+                    "The complaint changed after submission. Request a fresh review."
+                )
+
+            updated = await self._repo.decide_review(
+                complaint_id,
+                review_id,
+                payload,
+                actor.actor_id,
+                self._clock.now_utc(),
+            )
+            await self._record(
+                actor, complaint_id, f"resolution_review_{payload.decision}", review_id
+            )
+            if updated.decision == "approved":
+                await self._workflow.propose_resolution(
+                    actor,
+                    complaint_id=complaint_id,
+                    resolution_summary=updated.resolution_summary,
+                    request_id=request_id_var.get(),
+                    approved_review_id=review_id,
+                )
+            return updated
+
+    async def _record(
+        self,
+        actor: ActorContext,
+        complaint_id: str,
+        action: str,
+        record_id: UUID,
+    ) -> None:
+        await self._audit.record(
+            AuditEntry(
+                complaint_id=complaint_id,
+                actor_type=ActorType.USER,
+                actor_id=actor.actor_id,
+                action=action,
+                timestamp=self._clock.now_utc(),
+                request_id=request_id_var.get(),
+                metadata={"record_id": str(record_id)},
+            )
+        )

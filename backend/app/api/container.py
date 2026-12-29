@@ -53,6 +53,7 @@ from app.infrastructure.phase8_repository import (
     InMemoryWorkerHeartbeatRepository,
 )
 from app.infrastructure.policy_repository import InMemoryPolicyRepository
+from app.infrastructure.postgres_execution_repository import PostgreSQLExecutionRepository
 from app.infrastructure.postgres_hierarchy_repository import PostgresHierarchyRepository
 from app.infrastructure.postgres_historical_repository import PostgreSQLHistoricalRepository
 from app.infrastructure.postgres_master_data_repository import PostgreSQLMasterDataRepository
@@ -526,6 +527,9 @@ def build_default_container(settings: Settings) -> ServiceContainer:
         notification_service=notification_service,
         realtime_broker=realtime_broker,
         transaction_manager=transaction_manager,
+        execution_repository=(
+            PostgreSQLExecutionRepository(database_manager) if database_manager else None
+        ),
     )
     intake_service = UnifiedChannelIntakeService(
         complaint_service=complaint_service,

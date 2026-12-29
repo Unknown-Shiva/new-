@@ -5,6 +5,7 @@ import Link from "next/link";
 import { CheckCircle2, Info, TriangleAlert } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { RiskBadge, StatusBadge } from "@/components/StatusBadge";
+import PendingResolutionReviews from "@/components/PendingResolutionReviews";
 import { MasterSelect } from "@/components/MasterSelect";
 import {
   Disclosure,
@@ -152,6 +153,7 @@ export default function SupervisorCommandPage() {
         </Notice>
       )}
       {notice && <Notice tone="success">{notice}</Notice>}
+      <PendingResolutionReviews />
 
       {!ops || !drift ? (
         !error && (

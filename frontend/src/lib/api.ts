@@ -78,6 +78,7 @@ export interface ApiFetchOptions {
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  responseType?: "blob";
   onUnauthorized?: () => void;
 }
 
@@ -100,7 +101,7 @@ export async function apiFetch<T = unknown>(
 
   let body: BodyInit | undefined;
   if (options.body !== undefined) {
-    if (options.body instanceof FormData) {
+    if (options.body instanceof FormData || options.body instanceof Blob) {
       body = options.body;
     } else {
       headers["Content-Type"] = headers["Content-Type"] ?? "application/json";
@@ -118,6 +119,10 @@ export async function apiFetch<T = unknown>(
 
   if (response.status === 401 && options.onUnauthorized) {
     options.onUnauthorized();
+  }
+
+  if (response.ok && options.responseType === "blob") {
+    return (await response.blob()) as T;
   }
 
   const contentType = response.headers.get("content-type") ?? "";

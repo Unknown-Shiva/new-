@@ -1,0 +1,200 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { Notice, SectionTitle } from "@/components/ui";
+import { ApiError, apiFetch } from "@/lib/api";
+
+interface EvidenceItem {
+  evidence_id: string;
+  filename: string;
+  byte_count: number;
+}
+
+export interface ExecutionWorkspace {
+  available: boolean;
+  evidence: EvidenceItem[];
+  latest_review: {
+    review_id: string;
+    submitted_by: string;
+    resolution_summary: string;
+    evidence_ids: string[];
+    decision: "approved" | "changes_requested" | null;
+    remarks: string | null;
+  } | null;
+}
+
+export default function ExecutionReview({
+  workspace, path, token, actorId, canReview, canUpload, onChange, onUnauthorized,
+}: {
+  workspace: ExecutionWorkspace;
+  path: string;
+  token: string;
+  actorId: string;
+  canReview: boolean;
+  canUpload: boolean;
+  onChange: () => Promise<void>;
+  onUnauthorized: () => void;
+}) {
+  const [file, setFile] = useState<File | null>(null);
+  const uploadId = useRef<string | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [remarks, setRemarks] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const review = workspace.latest_review;
+  const pending = review?.decision === null;
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not complete this request.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="space-y-4">
+      <SectionTitle>Evidence and verification</SectionTitle>
+      <p className="text-iron">
+        Evidence files are staff-only. Once a file is added, a different supervisor or system admin
+        must verify the fix before it is sent to the citizen.
+      </p>
+      {error && <Notice tone="error">{error}</Notice>}
+
+      {workspace.evidence.length > 0 && (
+        <ul className="divide-y divide-slate-200">
+          {workspace.evidence.map((item) => (
+            <li key={item.evidence_id} className="flex items-center justify-between gap-4 py-2">
+              <span className="min-w-0 break-all">
+                {item.filename} ({Math.ceil(item.byte_count / 1024)} KB)
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost shrink-0"
+                disabled={busy}
+                onClick={() => void run(async () => {
+                  const blob = await apiFetch<Blob>(`${path}/evidence/${item.evidence_id}`, {
+                    token, responseType: "blob", onUnauthorized,
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = item.filename;
+                  link.click();
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                })}
+              >
+                Download<span className="sr-only"> {item.filename}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {canUpload && !pending && workspace.evidence.length < 10 && (
+        <form
+          className="space-y-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const id = uploadId.current;
+            if (!file || !id || busy) return;
+            void run(async () => {
+              if (file.size > 5 * 1024 * 1024) {
+                setError("Evidence cannot exceed 5 MiB.");
+                return;
+              }
+              await apiFetch(`${path}/evidence/${id}`, {
+                method: "PUT",
+                token,
+                body: file,
+                onUnauthorized,
+                headers: {
+                  "Content-Type": file.type,
+                  "X-Evidence-Filename": encodeURIComponent(file.name),
+                },
+              });
+              setFile(null);
+              if (fileInput.current) fileInput.current.value = "";
+              await onChange();
+            });
+          }}
+        >
+          <label className="block font-semibold" htmlFor="execution-file">Add a JPEG, PNG, or PDF</label>
+          <input
+            id="execution-file"
+            type="file"
+            ref={fileInput}
+            accept="image/jpeg,image/png,application/pdf"
+            required
+            className="input"
+            disabled={busy}
+            onChange={(event) => {
+              setFile(event.currentTarget.files?.[0] ?? null);
+              uploadId.current = crypto.randomUUID();
+            }}
+          />
+          <button type="submit" className="btn btn-ghost" disabled={busy || !file}>Upload evidence</button>
+        </form>
+      )}
+
+      {review && (
+        <div className="space-y-3 rounded border border-slate-200 p-4">
+          <h3 className="font-semibold">
+            {review.decision === "approved"
+              ? "Verification approved"
+              : review.decision === "changes_requested"
+                ? "Changes requested"
+                : "Waiting for supervisory review"}
+          </h3>
+          <p className="whitespace-pre-wrap">{review.resolution_summary}</p>
+          <p className="text-sm text-iron">
+            {review.evidence_ids.length} evidence {review.evidence_ids.length === 1 ? "file" : "files"} submitted.
+          </p>
+          {review.remarks && <p className="whitespace-pre-wrap">{review.remarks}</p>}
+          {pending && canReview && review.submitted_by !== actorId && (
+            <form
+              className="space-y-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (busy) return;
+                const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+                const decision = submitter?.value;
+                if (decision !== "approved" && decision !== "changes_requested") return;
+                void run(async () => {
+                  await apiFetch(`${path}/reviews/${review.review_id}/decision`, {
+                    method: "PUT", token, body: { decision, remarks }, onUnauthorized,
+                  });
+                  setRemarks("");
+                  await onChange();
+                });
+              }}
+            >
+              <label className="block font-semibold" htmlFor="verification-remarks">Review remarks</label>
+              <textarea
+                id="verification-remarks"
+                className="input"
+                required
+                minLength={3}
+                maxLength={1500}
+                value={remarks}
+                onChange={(event) => setRemarks(event.target.value)}
+              />
+              <div className="flex flex-wrap gap-2">
+                <button type="submit" className="btn btn-primary" value="approved" disabled={busy}>
+                  Approve and send to citizen
+                </button>
+                <button type="submit" className="btn btn-ghost" value="changes_requested" disabled={busy}>
+                  Request changes
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
