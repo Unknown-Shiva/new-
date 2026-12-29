@@ -13,8 +13,10 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Identity,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     String,
     Table,
@@ -24,7 +26,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 
 PGVECTOR_EMBEDDING_DIMENSIONS = 384
@@ -1666,3 +1668,67 @@ realtime_events_table = Table(
 )
 
 Index("ix_realtime_events_created_at", realtime_events_table.c.created_at)
+
+
+complaint_execution_evidence_table = Table(
+    "complaint_execution_evidence",
+    metadata,
+    Column(
+        "complaint_id",
+        String(16),
+        ForeignKey("complaints.complaint_id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("evidence_id", PGUUID(as_uuid=True), primary_key=True),
+    Column("filename", String(160), nullable=False),
+    Column("media_type", String(32), nullable=False),
+    Column("uploaded_by", String(128), nullable=False),
+    Column("uploaded_at", DateTime(timezone=True), nullable=False),
+    Column("content", LargeBinary, nullable=False),
+    CheckConstraint("octet_length(content) BETWEEN 1 AND 5242880", name="content_size"),
+    CheckConstraint(
+        "media_type IN ('image/jpeg', 'image/png', 'application/pdf')", name="media_type",
+    ),
+)
+
+complaint_resolution_reviews_table = Table(
+    "complaint_resolution_reviews",
+    metadata,
+    Column("sequence", BigInteger, Identity(), primary_key=True),
+    Column(
+        "complaint_id",
+        String(16),
+        ForeignKey("complaints.complaint_id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("review_id", PGUUID(as_uuid=True), nullable=False),
+    Column("submitted_by", String(128), nullable=False),
+    Column("resolution_summary", Text, nullable=False),
+    Column("evidence_ids", ARRAY(PGUUID(as_uuid=True)), nullable=False),
+    Column("submitted_at", DateTime(timezone=True), nullable=False),
+    Column("complaint_updated_at", DateTime(timezone=True), nullable=False),
+    Column("decision", String(24)),
+    Column("reviewed_by", String(128)),
+    Column("remarks", Text),
+    Column("reviewed_at", DateTime(timezone=True)),
+    UniqueConstraint("complaint_id", "review_id"),
+    CheckConstraint("cardinality(evidence_ids) > 0", name="evidence_present"),
+    CheckConstraint(
+        "(decision IS NULL AND reviewed_by IS NULL AND remarks IS NULL AND reviewed_at IS NULL) OR "
+        "(decision IS NOT NULL AND decision IN ('approved', 'changes_requested') "
+        "AND reviewed_by IS NOT NULL AND reviewed_by <> submitted_by "
+        "AND remarks IS NOT NULL AND reviewed_at IS NOT NULL)",
+        name="review_decision",
+    ),
+)
+Index(
+    "ix_complaint_resolution_reviews_latest",
+    complaint_resolution_reviews_table.c.complaint_id,
+    complaint_resolution_reviews_table.c.sequence,
+)
+Index(
+    "uq_complaint_resolution_reviews_pending",
+    complaint_resolution_reviews_table.c.complaint_id,
+    unique=True,
+    postgresql_where=complaint_resolution_reviews_table.c.decision.is_(None),
+)

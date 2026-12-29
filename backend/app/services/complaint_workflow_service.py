@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from app.core.errors import AuthorizationError, ConflictError, NotFoundError, ValidationAppError
 from app.core.security import ActorContext, mask_identifier
@@ -16,7 +16,7 @@ from app.historical.services.incident_service import IncidentService
 from app.historical.services.retrieval_service import HistoricalRetrievalService
 from app.interfaces.audit import AuditSink
 from app.interfaces.clock import Clock
-from app.interfaces.complaint import ComplaintRepository
+from app.interfaces.complaint import ComplaintRepository, ResolutionReviewGate
 from app.interfaces.historical import HistoricalRepository
 from app.interfaces.master_data import MasterDataRepository
 from app.interfaces.phase8 import CommunicationRepository
@@ -26,6 +26,7 @@ from app.models.audit import AuditEntry
 from app.models.complaint import ComplaintRecord
 from app.models.enums import (
     ActorType,
+    CanonicalRole,
     Channel,
     CommunicationEntryType,
     CommunicationVisibility,
@@ -169,6 +170,7 @@ class ComplaintWorkflowService:
         notification_service: UnifiedNotificationService | None = None,
         realtime_broker: RealtimeEventBroker | None = None,
         transaction_manager: TransactionManager | None = None,
+        execution_repository: ResolutionReviewGate | None = None,
     ) -> None:
         self._complaints = complaint_repository
         self._comms = communication_repository
@@ -185,6 +187,7 @@ class ComplaintWorkflowService:
         self._notifications = notification_service
         self._realtime = realtime_broker
         self._tx = transaction_manager or NoOpTransactionManager()
+        self._execution = execution_repository
 
     def _schedule_realtime_post_commit(
         self,
@@ -222,9 +225,9 @@ class ComplaintWorkflowService:
         decisions: tuple[PolicyDecision, ...] = (),
     ) -> None:
         """Enforce department isolation when caller (officer/supervisor) is department-scoped."""
-        if actor.role == Role.ADMIN:
-            return
-        if actor.role not in {Role.OFFICER, Role.SUPERVISOR} or not actor.department_code:
+        if actor.canonical_role not in {
+            CanonicalRole.LOCAL_OFFICER, CanonicalRole.LOCAL_SUPERVISOR,
+        } or not actor.department_code:
             return
         if routed_department_code_for(record, decisions) != actor.department_code.strip().lower():
             raise AuthorizationError(
@@ -863,6 +866,8 @@ class ComplaintWorkflowService:
 
         now = self._clock.now_utc()
         async with self._tx.transaction():
+            if new_status is ComplaintStatus.RESOLUTION_PROPOSED:
+                await self._require_resolution_review(cleaned)
             updated = await self._complaints.update_status(
                 complaint_id=cleaned,
                 new_status=new_status,
@@ -1134,6 +1139,37 @@ class ComplaintWorkflowService:
             )
         return updated
 
+    async def _require_resolution_review(
+        self,
+        complaint_id: str,
+        *,
+        approved_review_id: UUID | None = None,
+        actor_id: str | None = None,
+        resolution_summary: str | None = None,
+    ) -> None:
+        """Guard every proposal for complaints that have entered the evidence workflow."""
+        if self._execution is None:
+            return
+        await self._execution.lock_complaint(complaint_id)
+        if not await self._execution.has_evidence(complaint_id):
+            return
+        review = (
+            await self._execution.get_review(complaint_id)
+            if approved_review_id is not None
+            else None
+        )
+        if (
+            review is None
+            or review.review_id != approved_review_id
+            or review.decision != "approved"
+            or review.reviewed_by != actor_id
+            or review.resolution_summary != resolution_summary
+        ):
+            raise ConflictError(
+                "A supervisor must approve the evidence before the fix can be sent to the citizen.",
+                code="resolution_review_required",
+            )
+
     async def propose_resolution(
         self,
         actor: ActorContext,
@@ -1141,25 +1177,32 @@ class ComplaintWorkflowService:
         complaint_id: str,
         resolution_summary: str,
         request_id: str | None = None,
+        approved_review_id: UUID | None = None,
     ) -> ComplaintRecord:
         """Officer proposes resolution for citizen review/confirmation (no automatic close)."""
         cleaned = complaint_id.strip().upper()
         parse_complaint_id(cleaned)
-        record = await self._complaints.get_by_id(cleaned)
-        if record is None:
-            raise NotFoundError(f"Complaint '{cleaned}' was not found.")
-        decs = (
-            await self._policy_repo.list_decisions_for_complaint(cleaned, limit=10_000)
-            if self._policy_repo is not None
-            else ()
-        )
-        self._enforce_staff_department_scope(actor, record, decisions=decs)
-        if record.status == ComplaintStatus.CLOSED:
-            raise ConflictError("Closed complaints cannot accept new resolution proposals.")
-
-        now = self._clock.now_utc()
         summary_clean = resolution_summary.strip()
+        now = self._clock.now_utc()
         async with self._tx.transaction():
+            await self._require_resolution_review(
+                cleaned,
+                approved_review_id=approved_review_id,
+                actor_id=actor.actor_id,
+                resolution_summary=summary_clean,
+            )
+            record = await self._complaints.get_by_id(cleaned)
+            if record is None:
+                raise NotFoundError(f"Complaint '{cleaned}' was not found.")
+            decs = (
+                await self._policy_repo.list_decisions_for_complaint(cleaned, limit=10_000)
+                if self._policy_repo is not None
+                else ()
+            )
+            self._enforce_staff_department_scope(actor, record, decisions=decs)
+            if record.status == ComplaintStatus.CLOSED:
+                raise ConflictError("Closed complaints cannot accept new resolution proposals.")
+
             updated = await self._complaints.propose_resolution(
                 complaint_id=cleaned,
                 resolution_summary=summary_clean,
@@ -1191,32 +1234,38 @@ class ComplaintWorkflowService:
                 )
             )
 
-        if self._notifications is not None:
-            await self._notifications.notify_event(
-                event_type=NotificationEventType.RESOLUTION_PROPOSED,
-                recipient_user_ref=updated.channel_user_ref,
-                originating_channel=updated.originating_channel,
-                complaint_id=updated.complaint_id,
-                category_code=updated.category_code,
-                language=updated.language,
-                status_label=updated.status.value,
-                detail_summary=summary_clean,
-                idempotency_prefix=(
-                    f"res_prop:{updated.complaint_id}:{int(now.timestamp() * 1_000_000)}"
-                ),
-                request_id=request_id,
-            )
-        if self._realtime is not None:
-            effective_dept_pr = routed_department_code_for(updated, decs)
-            await self._realtime.publish(
-                event_type="complaint.resolution_proposed",
-                complaint_id=updated.complaint_id,
-                department_code=effective_dept_pr,
-                originating_channel=updated.originating_channel,
-                target_roles=(Role.OFFICER, Role.SUPERVISOR, Role.ADMIN, Role.STUDENT),
-                target_actor_ids=(updated.channel_user_ref,),
-                payload={"complaint_id": updated.complaint_id, "status": updated.status.value},
-            )
+            async def notify_citizen() -> None:
+                if self._notifications is not None:
+                    await self._notifications.notify_event(
+                        event_type=NotificationEventType.RESOLUTION_PROPOSED,
+                        recipient_user_ref=updated.channel_user_ref,
+                        originating_channel=updated.originating_channel,
+                        complaint_id=updated.complaint_id,
+                        category_code=updated.category_code,
+                        language=updated.language,
+                        status_label=updated.status.value,
+                        detail_summary=summary_clean,
+                        idempotency_prefix=(
+                            f"res_prop:{updated.complaint_id}:{int(now.timestamp() * 1_000_000)}"
+                        ),
+                        request_id=request_id,
+                    )
+                if self._realtime is not None:
+                    effective_dept_pr = routed_department_code_for(updated, decs)
+                    await self._realtime.publish(
+                        event_type="complaint.resolution_proposed",
+                        complaint_id=updated.complaint_id,
+                        department_code=effective_dept_pr,
+                        originating_channel=updated.originating_channel,
+                        target_roles=(Role.OFFICER, Role.SUPERVISOR, Role.ADMIN, Role.STUDENT),
+                        target_actor_ids=(updated.channel_user_ref,),
+                        payload={
+                            "complaint_id": updated.complaint_id,
+                            "status": updated.status.value,
+                        },
+                    )
+
+            self._tx.after_commit(notify_citizen)
         return updated
 
     async def citizen_confirm_resolution(

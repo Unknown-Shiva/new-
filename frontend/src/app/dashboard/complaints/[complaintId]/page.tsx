@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
 import { RiskBadge, StatusBadge } from "@/components/StatusBadge";
+import ExecutionReview, { type ExecutionWorkspace } from "@/components/ExecutionReview";
 import { MasterSelect } from "@/components/MasterSelect";
 import { Disclosure, Facts, Field, ListSkeleton, Notice, SectionTitle } from "@/components/ui";
 import { ApiError, apiFetch } from "@/lib/api";
@@ -49,6 +50,11 @@ export default function ComplaintDetailWorkspacePage() {
   const { departments, departmentName, categoryName } = useMasterLists();
   const messageRef = useRef<HTMLDivElement>(null);
   const prefilled = useRef(false);
+  const requestedReview = useRef<{ summary: string; path: string } | null>(null);
+  const [execution, setExecution] = useState<{ id: string; data: ExecutionWorkspace } | null>(null);
+  const verification = execution?.id === complaintId ? execution.data : null;
+  const executionPath = `/staff/complaints/${encodeURIComponent(complaintId)}/execution`;
+  const evidenceReviewRequired = Boolean(verification?.evidence.length);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,6 +84,8 @@ export default function ComplaintDetailWorkspacePage() {
       token,
       onUnauthorized: logout,
     });
+    const verificationPromise = apiFetch<ExecutionWorkspace>(executionPath, { token })
+      .catch(() => null);
     const prioPromise = apiFetch<PriorityBreakdownResponse>(
       `/complaints/${complaintId}/priority`,
       { token },
@@ -98,8 +106,9 @@ export default function ComplaintDetailWorkspacePage() {
     void whsPromise.then((whs) => setWebhookDeliveries(whs));
 
     try {
-      const res = await detailPromise;
+      const [res, verificationResult] = await Promise.all([detailPromise, verificationPromise]);
       setDetail(res);
+      setExecution(verificationResult ? { id: complaintId, data: verificationResult } : null);
       setError(null);
       // Later refreshes must not overwrite what the officer is typing.
       if (!prefilled.current) {
@@ -118,7 +127,7 @@ export default function ComplaintDetailWorkspacePage() {
           : "We could not load this complaint. Please try again.",
       );
     }
-  }, [session?.accessToken, complaintId, logout]);
+  }, [session?.accessToken, complaintId, executionPath, logout]);
 
   useEffect(() => {
     void loadDetail();
@@ -133,6 +142,7 @@ export default function ComplaintDetailWorkspacePage() {
     body: unknown,
     successMessage: string,
     clearInputs?: () => void,
+    method = "POST",
   ) => {
     if (!session?.accessToken || submitting) return;
     setSubmitting(true);
@@ -140,7 +150,7 @@ export default function ComplaintDetailWorkspacePage() {
     setFeedback(null);
     try {
       await apiFetch(path, {
-        method: "POST",
+        method,
         token: session.accessToken,
         body,
         onUnauthorized: logout,
@@ -450,6 +460,10 @@ export default function ComplaintDetailWorkspacePage() {
                     {submitting ? "Saving" : "Close as resolved"}
                   </button>
                 </>
+              ) : verification?.latest_review?.decision === null ? (
+                <p className="mt-2 text-[17px] leading-7">
+                  This fix is waiting for a supervisor. See the evidence and verification section.
+                </p>
               ) : WAITING[detail.status] ? (
                 <p className="mt-2 text-[17px] leading-7">{WAITING[detail.status]}</p>
               ) : ["submitted", "awaiting_review", "reopened"].includes(detail.status) ? (
@@ -481,23 +495,38 @@ export default function ComplaintDetailWorkspacePage() {
                   onSubmit={(e) => {
                     e.preventDefault();
                     const proof = resolutionEvidence.trim();
+                    const summary = proof
+                      ? `${resolutionInput.trim()}\nProof: ${proof}`
+                      : resolutionInput.trim();
+                    let path = `/complaints/${complaintId}/propose-resolution`;
+                    if (evidenceReviewRequired) {
+                      const previous = requestedReview.current;
+                      const reviewPath = previous?.summary === summary
+                        && previous.path.startsWith(executionPath)
+                        ? previous.path
+                        : `${executionPath}/reviews/${crypto.randomUUID()}`;
+                      requestedReview.current = { summary, path: reviewPath };
+                      path = reviewPath;
+                    }
                     void runAction(
-                      `/complaints/${complaintId}/propose-resolution`,
-                      {
-                        resolution_summary: proof
-                          ? `${resolutionInput.trim()}\nProof: ${proof}`
-                          : resolutionInput.trim(),
-                      },
-                      "The fix was sent to the citizen to confirm or reject.",
+                      path,
+                      { resolution_summary: summary },
+                      evidenceReviewRequired
+                        ? "The fix was sent for supervisory review."
+                        : "The fix was sent to the citizen to confirm or reject.",
                       () => {
+                        requestedReview.current = null;
                         setResolutionInput("");
                         setResolutionEvidence("");
                       },
+                      evidenceReviewRequired ? "PUT" : "POST",
                     );
                   }}
                 >
                   <p className="text-[17px] leading-7">
-                    When the work is done, tell the citizen what you fixed. They confirm it.
+                    {evidenceReviewRequired
+                      ? "Describe the fix for supervisory review. The citizen sees it after approval."
+                      : "When the work is done, tell the citizen what you fixed. They confirm it."}
                   </p>
                   <button
                     type="button"
@@ -550,11 +579,27 @@ export default function ComplaintDetailWorkspacePage() {
                     disabled={submitting}
                     className="btn mt-5 w-full cursor-pointer rounded-[4px] bg-white text-brand-ink hover:bg-brand-pale focus-visible:outline-white"
                   >
-                    {submitting ? "Sending" : "Send fix to the citizen"}
+                    {submitting
+                      ? "Sending"
+                      : evidenceReviewRequired ? "Submit for verification" : "Send fix to the citizen"}
                   </button>
                 </form>
               )}
             </section>
+
+            {verification?.available && session && (
+              <ExecutionReview
+                key={complaintId}
+                workspace={verification}
+                path={executionPath}
+                token={session.accessToken}
+                actorId={session.actorId}
+                canReview={session.role === "supervisor" || session.role === "admin"}
+                canUpload={["awaiting_review", "under_review", "reopened"].includes(detail.status)}
+                onChange={loadDetail}
+                onUnauthorized={logout}
+              />
+            )}
 
             <section className="text-[17px] leading-7">
               <SectionTitle>Risk of being late</SectionTitle>

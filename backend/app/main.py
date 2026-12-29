@@ -99,7 +99,10 @@ def create_app(
             allow_origins=resolved_settings.cors_allowed_origins,
             allow_credentials=False,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Last-Event-ID"],
+            allow_headers=[
+                "Authorization", "Content-Type", "X-Request-ID", "Last-Event-ID",
+                "X-Evidence-Filename",
+            ],
         )
 
     # Added after CORS so RequestContextMiddleware runs outermost and guarantees

@@ -9,6 +9,7 @@ from uuid import UUID
 
 from app.models.complaint import CategoryOption, ComplaintRecord
 from app.models.enums import Channel, ComplaintStatus, UrgencyLevel
+from app.models.execution import ResolutionReview
 
 
 class CategoryRepository(Protocol):
@@ -139,3 +140,17 @@ class ComplaintRepository(Protocol):
     ) -> ComplaintRecord:
         """Reopen a complaint and increment dispute counters when resolution is disputed."""
         ...
+
+
+class ResolutionReviewGate(Protocol):
+    """Persistence checks used by the authorized complaint transition."""
+
+    async def lock_complaint(self, complaint_id: str) -> None: ...
+
+    async def has_evidence(self, complaint_id: str) -> bool: ...
+
+    async def get_review(
+        self,
+        complaint_id: str,
+        review_id: UUID | None = None,
+    ) -> ResolutionReview | None: ...
